@@ -59,6 +59,7 @@ import datetime as _dt
 import math as _math
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from urllib.parse import quote as _quote
 
@@ -373,10 +374,29 @@ def _hole_instances(shape) -> list[dict]:
         key = (round(p.X(), 1), round(p.Y(), 1), round(p.Z(), 1))
         dia = round(2 * cyl.Radius(), 2)
         rec = by_axis.get(key)
-        if rec is None or dia > rec["dia_mm"]:
-            by_axis[key] = {"dia_mm": dia,
-                            "axis_pt": _np.array([p.X(), p.Y(), p.Z()]),
-                            "axis_dir": _np.array([d.X(), d.Y(), d.Z()])}
+        if rec is None:
+            rec = by_axis[key] = {
+                "dia_mm": dia,
+                "axis_pt": _np.array([p.X(), p.Y(), p.Z()]),
+                "axis_dir": _np.array([d.X(), d.Y(), d.Z()]),
+                "_bands": {}}
+        elif dia > rec["dia_mm"]:
+            rec["dia_mm"] = dia
+        # Bore length along the axis, per diameter band (a hole's two
+        # half-cylinders share one band; a counterbore adds a second).
+        rec["_bands"][dia] = max(rec["_bands"].get(dia, 0.0), vmax - vmin)
+    try:
+        bb = shape.BoundingBox()
+        span = (bb.xlen, bb.ylen, bb.zlen)
+    except Exception:
+        span = None
+    for rec in by_axis.values():
+        length = sum(rec.pop("_bands").values())
+        rec["depth_mm"] = round(length, 2)
+        # Through = the bore runs the whole part along its own axis.
+        along = (sum(abs(float(a)) * sp for a, sp in
+                     zip(rec["axis_dir"], span)) if span else None)
+        rec["through"] = bool(along and length >= along - 0.3)
     return list(by_axis.values())
 
 
@@ -1317,6 +1337,11 @@ class _Sheet:
             f'text-anchor="{anchor}" font-weight="{weight}" fill="{fill}"'
             f'{tr}>{_html.escape(str(s))}</text>')
 
+    def measure(self, s, size=13, weight="normal") -> float:
+        """Rendered width of `s` in px. The SVG page is drawn by whatever
+        font the viewer has, so this is a deliberately generous estimate."""
+        return len(str(s)) * size * (0.58 if weight == "bold" else 0.55)
+
     def line(self, x1, y1, x2, y2, w=1, color="#111", dash=""):
         d = f' stroke-dasharray="{dash}"' if dash else ""
         self.items.append(
@@ -1399,7 +1424,7 @@ class _Sheet:
             self.arrow(right, y, -1, 0)
             self.text(right + 22, y + 4, label, size=13, anchor="start")
 
-    def dim_v(self, top, bottom, x, value):
+    def dim_v(self, top, bottom, x, value, label_above=False):
         """A vertical dimension beside a view, the figure reading upward."""
         self.line(x - 12, top, x + 4, top, w=0.8)
         self.line(x - 12, bottom, x + 4, bottom, w=0.8)
@@ -1414,7 +1439,10 @@ class _Sheet:
             self.line(x, top - 16, x, bottom + 16, w=0.9)
             self.arrow(x, top, 0, 1)
             self.arrow(x, bottom, 0, -1)
-            self.text(x, bottom + 32, label, size=13, anchor="middle")
+            # A narrow figure normally hangs below the line; label_above
+            # lifts it clear of a narrow dim_h figure at the corner.
+            self.text(x, top - 20 if label_above else bottom + 32, label,
+                      size=13, anchor="middle")
 
     def svg(self, height) -> str:
         return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{self.W}" '
@@ -1424,14 +1452,57 @@ class _Sheet:
 
 
 def _step_font_path(bold: bool = False) -> str:
-    """Prism's own bundled body font — the same asset footage.py already
-    relies on for Reel's own PIL-drawn text, so no new font dependency is
-    introduced. Empty when even that is missing (a stripped-down checkout);
-    _Canvas falls back to Pillow's own built-in font rather than fail."""
+    """Prism's own bundled body font (Barlow, which has x - Ø ≈ and the
+    other glyphs the sheet prints), found wherever the app keeps its assets
+    -- next to the engine, one or two folders up, or inside a frozen
+    bundle -- then a system font that also carries them. Empty only when
+    none of that exists; _Canvas then falls back to Pillow's built-in font
+    and swaps any glyph it lacks for plain ASCII (see _Canvas._safe), so a
+    missing font can no longer print boxes."""
     name = "Barlow-Bold.ttf" if bold else "Barlow-Regular.ttf"
-    bundled = os.path.abspath(os.path.join(
-        os.path.dirname(__file__), "..", "..", "assets", "fonts", name))
-    return bundled if os.path.isfile(bundled) else ""
+    here = os.path.dirname(os.path.abspath(__file__))
+    roots = [os.path.join(here, *([".."] * n), "assets", "fonts")
+             for n in (1, 2, 3)]
+    frozen = getattr(sys, "_MEIPASS", "")
+    if frozen:
+        roots += [os.path.join(frozen, "assets", "fonts"),
+                  os.path.join(frozen, "prism_gui", "assets", "fonts")]
+    cands = [os.path.join(r, name) for r in roots]
+    sysfonts = (
+        ("DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf", "NotoSans-Bold.ttf",
+         "arialbd.ttf", "Arial Bold.ttf", "segoeuib.ttf")
+        if bold else
+        ("DejaVuSans.ttf", "LiberationSans-Regular.ttf", "NotoSans-Regular.ttf",
+         "arial.ttf", "Arial.ttf", "segoeui.ttf"))
+    for d in ("/usr/share/fonts/truetype/dejavu",
+              "/usr/share/fonts/truetype/liberation",
+              "/usr/share/fonts/truetype/noto", "/usr/share/fonts/TTF",
+              "/Library/Fonts", "/System/Library/Fonts/Supplemental",
+              "C:\\Windows\\Fonts"):
+        cands += [os.path.join(d, f) for f in sysfonts]
+    for c in cands:
+        if os.path.isfile(c):
+            return os.path.abspath(c)
+    return ""
+
+
+# What a plain font gets when it lacks a glyph the sheet prints.
+_ASCII_FALLBACK = {"—": "-", "–": "-", "−": "-", "×": "x", "≈": "~",
+                   "·": "-", "Ø": "D", "ø": "d", "⌀": "D", "→": "->",
+                   "≥": ">=", "≤": "<=", "°": " deg", "’": "'", "“": '"',
+                   "”": '"', "…": "..."}
+
+
+def _glyph_ok(font, ch: str) -> bool:
+    """True when `font` really draws `ch` -- not its empty-box .notdef."""
+    def ink(c):
+        im = _PILImage.new("L", (int(font.size * 2) + 8, int(font.size * 2) + 8))
+        _PILImageDraw.Draw(im).text((4, 4), c, font=font, fill=255)
+        return font.getlength(c), im.tobytes()
+    try:
+        return ink(ch) != ink("\U0010fffe")
+    except Exception:
+        return False
 
 
 class _Canvas:
@@ -1459,10 +1530,31 @@ class _Canvas:
     dim_h = _Sheet.dim_h
     dim_v = _Sheet.dim_v
 
+    def _safe(self, s: str, size, bold) -> str:
+        """`s` with every glyph the page font cannot draw swapped for plain
+        ASCII, so a missing glyph never prints as an empty box."""
+        font = self._font(size, bold)
+        out = []
+        for ch in str(s):
+            if ch.isascii() or _glyph_ok(font, ch):
+                out.append(ch)
+            else:
+                import unicodedata
+                alt = _ASCII_FALLBACK.get(ch) or unicodedata.normalize(
+                    "NFKD", ch).encode("ascii", "ignore").decode() or "?"
+                out.append(alt)
+        return "".join(out)
+
+    def measure(self, s, size=13, weight="normal") -> float:
+        """Rendered width of `s` in px, from the page font itself."""
+        bold = weight == "bold"
+        return self._font(size, bold).getlength(
+            self._safe(s, size, bold)) / self.SCALE
+
     def text(self, x, y, s, size=13, anchor="start", weight="normal",
              fill="#111", rotate=None):
-        self._ops.append(("text", x, y, str(s), size, anchor,
-                          weight == "bold", fill, rotate))
+        self._ops.append(("text", x, y, self._safe(s, size, weight == "bold"),
+                          size, anchor, weight == "bold", fill, rotate))
 
     def line(self, x1, y1, x2, y2, w=1, color="#111", dash=""):
         self._ops.append(("line", x1, y1, x2, y2, w, color, dash))
@@ -1627,7 +1719,247 @@ class _Canvas:
         return img
 
 
-def _draw_part(sh: _Sheet, index: int, part: dict, shape, mode: str) -> None:
+_GENERIC_NAME = re.compile(
+    r"open\s*cascade|step\s*translator|^\s*$|^(none|null|unnamed|untitled|"
+    r"no ?name|product|part|assembly|compound|shape)[\s_\-.0-9]*$", re.I)
+
+
+def _part_title(part: dict, file_name: str = "") -> str:
+    """The name a part carries on the sheet. A STEP exporter's own banner
+    ("Open CASCADE STEP translator 7.9 1") is not a part name; the file's
+    own name is."""
+    name = str(part.get("name") or "")
+    if _GENERIC_NAME.search(name):
+        stem = os.path.splitext(os.path.basename(str(file_name or "")))[0]
+        return stem or name or "part"
+    return name
+
+
+def _wrap_text(sh, text: str, size: float, width: float, weight="normal",
+               max_lines: int = 2) -> list[str]:
+    """`text` broken at spaces into at most `max_lines` lines that fit
+    `width` px; the last line is cut with '...' if it still does not."""
+    words, lines, cur = str(text).split(" "), [], ""
+    for w in words:
+        trial = (cur + " " + w).strip()
+        if cur and sh.measure(trial, size, weight) > width:
+            lines.append(cur)
+            cur = w
+        else:
+            cur = trial
+    lines.append(cur)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines - 1] + [" ".join(lines[max_lines - 1:])]
+    last = lines[-1]
+    while len(last) > 1 and sh.measure(last, size, weight) > width:
+        last = last[:-2] + "..." if not last.endswith("...") else (
+            last[:-4] + "...")
+    lines[-1] = last
+    return lines
+
+
+def _seg_hits_box(p, q, box, pad=0.0) -> bool:
+    """Does the segment p-q touch `box` (x0, y0, x1, y1)? Liang-Barsky."""
+    x0, y0, x1, y1 = box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    t0, t1 = 0.0, 1.0
+    for pp, qq in ((-dx, p[0] - x0), (dx, x1 - p[0]),
+                   (-dy, p[1] - y0), (dy, y1 - p[1])):
+        if abs(pp) < 1e-9:
+            if qq < 0:
+                return False
+        else:
+            t = qq / pp
+            if pp < 0:
+                t0 = max(t0, t)
+            else:
+                t1 = min(t1, t)
+            if t0 > t1:
+                return False
+    return True
+
+
+def _seg_pt_dist(p, q, c) -> float:
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    L2 = dx * dx + dy * dy
+    t = 0.0 if L2 < 1e-9 else max(0.0, min(1.0, (
+        (c[0] - p[0]) * dx + (c[1] - p[1]) * dy) / L2))
+    return _math.hypot(p[0] + t * dx - c[0], p[1] + t * dy - c[1])
+
+
+def _segs_cross(a, b, c, d) -> bool:
+    def o(p, q, r):
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    return (o(a, b, c) * o(a, b, d) < 0) and (o(c, d, a) * o(c, d, b) < 0)
+
+
+def _tag_holes(sh, holes: list, outline: tuple, obstacles: list) -> list:
+    """Numbers every hole of one view OUTSIDE the part's outline, the way a
+    draughtsman does: the tag (same H-number as the hole table) sits in a
+    clear lane above or left of the view, and a thin leader runs from it to
+    the hole's rim. `holes` = [(tag, cx, cy, r)] in page px; `outline` =
+    (left, top, right, bottom) of the drawn view; `obstacles` = boxes a tag
+    must stay off (view title, dimension lines). A tag never lands on the
+    outline, another tag, an obstacle, or its leader on another hole or
+    leader. Returns the tag boxes placed (for callers/tests)."""
+    left, top, right, bottom = outline
+    size = 11.5
+    placed: list = []                 # tag boxes
+    leaders: list = []                # ((x0,y0),(x1,y1))
+    fence = (left - 3, top - 3, right + 3, bottom + 3)
+
+    def candidates(tag_w, cx, cy):
+        h = 13.0
+        out = []
+        for tier in (0, 1):                      # lanes above the view
+            ty = top - 11 - tier * 16
+            for k in range(0, 60):
+                for sgn in ((1,) if k == 0 else (1, -1)):
+                    tx = cx + sgn * k * 5
+                    if left - 44 <= tx <= right + 4:
+                        out.append((tx, ty, (tx, ty + h / 2), tier,
+                                    k * 5))
+        lx = left - 10 - tag_w / 2               # lane left of the view
+        for k in range(0, 80):
+            for sgn in ((1,) if k == 0 else (1, -1)):
+                ty = cy + sgn * k * 5
+                if top - 4 <= ty <= bottom + 4:
+                    out.append((lx, ty, (lx + tag_w / 2, ty), 0, k * 5))
+        return out
+
+    circles = [(h[1], h[2], h[3]) for h in holes]
+
+    def circle_hit(box) -> bool:
+        return any(_seg_hits_box((c[0], c[1]), (c[0], c[1]),
+                                 box, pad=c[2] + 1.5) for c in circles)
+
+    # Holes nearest the top-left corner first: they get the short leaders,
+    # the rest fan out behind them.
+    for tag, cx, cy, r in sorted(holes, key=lambda h: h[1] + 1.2 * h[2]):
+        tw = sh.measure(tag, size, "bold") + 4
+        others = [h for h in holes if h[0] != tag]
+        best = None
+        for tx, ty, anchor, tier, off in candidates(tw, cx, cy):
+            box = (tx - tw / 2, ty - 6.5, tx + tw / 2, ty + 6.5)
+            if _boxes_overlap(box, fence, 0):
+                continue
+            if any(_boxes_overlap(box, o, 1.0) for o in obstacles):
+                continue
+            if any(_boxes_overlap(box, o, 2.0) for o in placed):
+                continue
+            if any(_seg_hits_box(l[0], l[1], box) for l in leaders):
+                continue
+            ang = _math.atan2(anchor[1] - cy, anchor[0] - cx)
+            rim = (cx + r * _math.cos(ang), cy + r * _math.sin(ang))
+            if any(_seg_hits_box(anchor, rim, o) for o in placed):
+                continue
+            if any(_seg_pt_dist(anchor, rim, (o[1], o[2])) < o[3] + 2
+                   for o in others):
+                continue                  # would run through another hole
+            crossings = sum(_segs_cross(anchor, rim, l[0], l[1])
+                            for l in leaders)
+            score = (_math.hypot(anchor[0] - rim[0], anchor[1] - rim[1])
+                     + tier * 10 + off * 0.2 + crossings * 40)
+            if best is None or score < best[0]:
+                best = (score, tx, ty, box, (anchor, rim), rim)
+        if best is None:
+            # No clear lane (a very crowded view): beside the hole itself,
+            # off every other circle, tag and leader -- still numbered.
+            for dist in (r + 10, r + 16, r + 24, r + 34, r + 46):
+                for deg in range(-90, 270, 20):
+                    tx = cx + dist * _math.cos(_math.radians(deg))
+                    ty = cy + dist * _math.sin(_math.radians(deg))
+                    box = (tx - tw / 2, ty - 6.5, tx + tw / 2, ty + 6.5)
+                    if (not any(_boxes_overlap(box, o, 2.0) for o in placed)
+                            and not circle_hit(box)
+                            and not any(_seg_hits_box(l[0], l[1], box)
+                                        for l in leaders)
+                            and not any(_boxes_overlap(box, o, 1.0)
+                                        for o in obstacles)):
+                        best = (0, tx, ty, box, None, None)
+                        break
+                if best:
+                    break
+        if best is None:
+            # Last resort: the nearest free paper anywhere around the view,
+            # even touching a hole's rim -- a hole is never left unnumbered.
+            spots = sorted(((px, py) for px in range(int(left - 44),
+                                                     int(right + 8), 6)
+                            for py in range(int(top - 40), int(bottom + 6), 6)),
+                           key=lambda q: _math.hypot(q[0] - cx, q[1] - cy))
+            for tx, ty in spots:
+                box = (tx - tw / 2, ty - 6.5, tx + tw / 2, ty + 6.5)
+                if (not any(_boxes_overlap(box, o, 1.0) for o in placed)
+                        and not any(_boxes_overlap(box, o, 1.0)
+                                    for o in obstacles)):
+                    best = (0, tx, ty, box, None, None)
+                    break
+        if best is None:
+            continue
+        _sc, tx, ty, box, seg, rim = best
+        placed.append(box)
+        if seg:
+            leaders.append(seg)
+            sh.line(seg[0][0], seg[0][1], rim[0], rim[1], w=0.7,
+                    color="#1a5fb4")
+            sh.circle(rim[0], rim[1], 1.6, fill="#1a5fb4", stroke="#1a5fb4",
+                      sw=0.5)
+        sh.text(tx, ty + 4, tag, size=size, anchor="middle", weight="bold",
+                fill="#1a5fb4")
+    return placed
+
+
+def _hole_table(sh, x: float, y: float, named: list, max_w: float) -> float:
+    """The per-part hole schedule as a real table, sized to its content:
+    a header row (Mark | Dia | X | Y | Z | Depth), one numbered row per
+    hole, ruled and column-aligned (numbers right-aligned). Drawn with its
+    top-left at (x, y); returns the table's height. Never wider than
+    `max_w`."""
+    heads = ["MARK", "Ø DIA", "X", "Y", "Z", "DEPTH"]
+    rows = []
+    for h in named:
+        p = h["axis_pt"]
+        d = ("THRU" if h.get("through") else
+             f"{h['depth_mm']:.2f}" if h.get("depth_mm") else "-")
+        rows.append([h["tag"], f"{h['dia_mm']:.2f}", f"{p[0]:.2f}",
+                     f"{p[1]:.2f}", f"{p[2]:.2f}", d])
+    size = 11.5
+    pad = 9
+    while True:
+        widths = [max([sh.measure(heads[i], size, "bold")]
+                      + [sh.measure(r[i], size) for r in rows]) + 2 * pad
+                  for i in range(6)]
+        if sum(widths) <= max_w or size <= 8:
+            break
+        size -= 0.5
+    rh = size + 8
+    head_h = rh + 2
+    tw = sum(widths)
+    sh.rect(x, y, tw, head_h, stroke="#555", fill="#e9ecef", sw=1)
+    sh.rect(x, y, tw, head_h + rh * len(rows), stroke="#555", sw=1.2)
+    cx = x
+    for i, wdt in enumerate(widths):
+        if i:
+            sh.line(cx, y, cx, y + head_h + rh * len(rows), w=0.6,
+                    color="#888")
+        left_col = i == 0
+        tx = cx + pad if left_col else cx + wdt - pad
+        sh.text(tx, y + head_h - 7, heads[i], size=size, weight="bold",
+                anchor="start" if left_col else "end")
+        for k, r in enumerate(rows):
+            sh.text(tx, y + head_h + (k + 1) * rh - 6, r[i], size=size,
+                    anchor="start" if left_col else "end",
+                    weight="bold" if left_col else "normal",
+                    fill="#1a5fb4" if left_col else "#111")
+        cx += wdt
+    for k in range(len(rows)):
+        sh.line(x, y + head_h + k * rh, x + tw, y + head_h + k * rh, w=0.5,
+                color="#bbb")
+    return head_h + rh * len(rows)
+
+
+def _draw_part(sh: _Sheet, index: int, part: dict, shape, mode: str,
+               file_name: str = "") -> None:
     """One part's band: caption and isometric on the left, front over top in
     the middle, side over the per-hole schedule on the right — the layout
     of the hand-made sheet, and of the sheet the image model used to draw.
@@ -1652,23 +1984,31 @@ def _draw_part(sh: _Sheet, index: int, part: dict, shape, mode: str) -> None:
     # One scale for all three views of a part, so the front's width and the
     # top's width are the same line — and never larger than the box allows.
     pad = 1.0
-    scale = min(vw / (ext["x"] + pad), vw / (ext["y"] + pad),
-                vh / (ext["y"] + pad), vh / (ext["z"] + pad),
+    # Each view keeps a lane of clear paper left of and above its part for
+    # the hole tags (see _tag_holes), so the part is scaled into the box
+    # less that lane.
+    aw, ah = vw - 2 * 44, vh - 56
+    scale = min(aw / (ext["x"] + pad), aw / (ext["y"] + pad),
+                ah / (ext["y"] + pad), ah / (ext["z"] + pad),
                 6.0)                  # never blow a tiny part up past 6 px/mm
     scale = max(scale, 0.05)
 
     # ── caption + isometric ───────────────────────────────────────────
-    sh.text(col1, y0 + 22, f"{index}) {part['name'].upper()} — 1 NOS",
-            size=19, weight="bold")
+    cap = _wrap_text(sh, f"{index}) {_part_title(part, file_name).upper()}"
+                     " — 1 NOS", 19, col2 - col1 - 24, "bold")
+    for k, ln in enumerate(cap):
+        sh.text(col1, y0 + 22 + k * 22, ln, size=19, weight="bold")
+    cy_ = y0 + 22 + (len(cap) - 1) * 22
     stock = (f"t≈{part['thickness_mm']:.2f} mm SHEET" if mode == "metal"
              else f"wall≈{part['thickness_mm']:.2f} mm")
-    sh.text(col1 + 10, y0 + 44, stock, size=13, fill="#333")
+    sh.text(col1 + 10, cy_ + 22, stock, size=13, fill="#333")
+    iso_top = cy_ + 38
     iso = _project(shape, (1, -1.2, 1))
     if iso:
         xmin, xmax, ymin, ymax = iso["bb"]
         s_iso = min(300 / max(xmax - xmin, 1e-6), 240 / max(ymax - ymin, 1e-6),
                     scale * 0.85)
-        sh.view(iso, col1, y0 + 60, s_iso, 320, 250)
+        sh.view(iso, col1, iso_top, s_iso, 320, 250)
 
     # ── front over top ────────────────────────────────────────────────
     y_front = y0 + 30
@@ -1688,47 +2028,57 @@ def _draw_part(sh: _Sheet, index: int, part: dict, shape, mode: str) -> None:
             continue
         left, top, right, bottom = sh.view(proj, bx, by, scale, vw, vh)
         sh.dim_h(left, right, bottom + 24, ext[ax_w])
-        sh.dim_v(top, bottom, right + 26, ext[ax_h])
+        sh.dim_v(top, bottom, right + 26, ext[ax_h], label_above=True)
 
-        # ── tag + leader arrow for every hole this view shows as a
-        # circle ──────────────────────────────────────────────────────
+        # ── tag + leader for every hole this view shows as a circle,
+        # the tag outside the outline and clear of the dimension lines ───
         xmin, _xmax, _ymin, ymax = proj["bb"]
         tx0, ty0 = left - xmin * scale, top + ymax * scale
-        view_labels: list = []
+        pts = []
         for h in by_view.get(title, []):
             u = float(h["axis_pt"][_AXIS_INDEX[ax_w]])
             w_ = float(h["axis_pt"][_AXIS_INDEX[ax_h]])
-            cx, cy = tx0 + u * scale, ty0 - w_ * scale
-            r = max(h["dia_mm"] / 2 * scale, 1.3)
-            lx, ly, leadered = _place_label(
-                (cx, cy), (cx + r + 16, cy - r - 10), h["tag"], 11.5,
-                "start", view_labels)
-            if leadered:
-                sh.line(lx, ly, cx, cy, w=0.7, color="#1a5fb4")
-            sh.arrow(cx, cy, cx - lx, cy - ly)
-            sh.text(lx, ly, h["tag"], size=11.5, weight="bold",
-                    fill="#1a5fb4")
+            pts.append((h["tag"], tx0 + u * scale, ty0 - w_ * scale,
+                        max(h["dia_mm"] / 2 * scale, 1.3)))
+        if pts:
+            tw_ = sh.measure(title, 13, "bold")
+            _tag_holes(sh, pts, (left, top, right, bottom), [
+                (bx + vw / 2 - tw_ / 2 - 2, by - 22, bx + vw / 2 + tw_ / 2 + 2,
+                 by - 4),                                  # the view's title
+                (left - 8, bottom + 6, right + 8, bottom + 40),   # width dim
+                (right + 6, top - 36, right + 64, bottom + 40),   # height dim
+            ])
 
     # ── per-hole schedule under the side view ───────────────────────────
     ty = y_side + vh + 70
-    tx = col3 + 40
-    sh.text(tx, ty, f"HOLES ({part['name'].upper()})", size=13, weight="bold")
+    tx = col3
+    sh.text(tx, ty - 8, f"HOLE TABLE ({len(named)})" if named else "HOLES",
+            size=13, weight="bold")
     if named:
-        for k, h in enumerate(named):
-            p = h["axis_pt"]
-            sh.text(tx, ty + 22 + k * 17,
-                    f"{h['tag']:<3s} Ø{h['dia_mm']:g}  "
-                    f"X{p[0]:.2f} Y{p[1]:.2f} Z{p[2]:.2f}", size=11)
-        table_h = 30 + len(named) * 17
+        sh.text(W - M, ty - 8, "all sizes in mm", size=11, anchor="end",
+                fill="#555")
+        table_h = _hole_table(sh, tx, ty, named, W - M - tx) + 8
     else:
-        sh.text(tx, ty + 22, "no holes", size=13, fill="#555")
-        table_h = 50
-    sh.rect(tx - 12, ty - 18, 280, table_h, stroke="#777")
-    # weight line, under the caption side
-    sh.text(col1 + 10, y0 + 330, f"volume {part['volume_cm3']:.2f} cm3 · "
-            f"{_weights(part['volume_cm3'], mode)}", size=11.5, fill="#444")
+        sh.text(tx, ty + 14, "no holes", size=13, fill="#555")
+        table_h = 30
+    # weight lines, under the isometric
+    wy = iso_top + 262
+    sh.text(col1 + 10, wy, f"volume {part['volume_cm3']:.2f} cm3", size=11.5,
+            fill="#444")
+    lines, cur = [], ""
+    for item in _weights(part['volume_cm3'], mode).split(" · "):
+        trial = f"{cur}  /  {item}" if cur else item
+        if cur and sh.measure(trial, 11.5) > col2 - col1 - 34:
+            lines.append(cur)
+            cur = item
+        else:
+            cur = trial
+    lines.append(cur)
+    for k, ln in enumerate(lines):
+        sh.text(col1 + 10, wy + 17 * (k + 1), ln, size=11.5, fill="#444")
+    wy += 17 * len(lines)
 
-    band_bottom = max(bottom_used, ty + table_h + 10, y0 + 345)
+    band_bottom = max(bottom_used, ty + table_h + 10, wy + 70)
     sh.line(M, band_bottom, W - M, band_bottom, w=1.2, color="#222")
     sh.y = band_bottom + 22
 
@@ -1881,7 +2231,7 @@ def _flat_named_holes(flat: dict) -> tuple[list[str], dict[float, int]]:
 
 
 def _draw_flat_pattern(sh: _Sheet, index: int, part: dict, shape,
-                       with_isometric: bool = True) -> None:
+                       with_isometric: bool = True, file_name: str = "") -> None:
     """The section a shop-floor worker actually reads: the flat sheet a
     cutting list quotes from, on its own — not folded into a table of
     figures they have to cross-reference. Every hole carries its own
@@ -1899,7 +2249,7 @@ def _draw_flat_pattern(sh: _Sheet, index: int, part: dict, shape,
     y0 = sh.y
     fw, fh = flat["flat_size_mm"]
 
-    sh.text(M, y0 + 22, f"{index}) {part['name'].upper()}", size=19,
+    sh.text(M, y0 + 22, f"{index}) {_part_title(part, file_name).upper()}", size=19,
             weight="bold")
     sh.text(M + 10, y0 + 44,
             f"{fw:.2f} x {fh:.2f} x {part['thickness_mm']:.2f} mm crc — 1 nos",
@@ -2229,7 +2579,7 @@ def _lay_out_sheet(sh, report: dict) -> None:
     for i, part in enumerate(report["parts"], 1):
         shape = shapes.get(part["name"])
         if shape is None:
-            sh.text(sh.M, sh.y + 22, f"{i}) {part['name'].upper()} — "
+            sh.text(sh.M, sh.y + 22, f"{i}) {_part_title(part, report['file']).upper()} — "
                     f"{_caption(part, report['mode'])}", size=16, weight="bold")
             sh.text(sh.M + 10, sh.y + 44, "(no geometry to draw)", size=12,
                     fill="#8a9098")
@@ -2241,9 +2591,9 @@ def _lay_out_sheet(sh, report: dict) -> None:
         # whose bends did not resolve to simple folds, where it is the
         # only real drawing there is to show.
         if part.get("flat"):
-            _draw_flat_pattern(sh, i, part, shape)
+            _draw_flat_pattern(sh, i, part, shape, file_name=report['file'])
         else:
-            _draw_part(sh, i, part, shape, report["mode"])
+            _draw_part(sh, i, part, shape, report["mode"], report["file"])
     _title_block(sh, report)
 
 
@@ -2288,7 +2638,7 @@ def render_sheet(report: dict, out_dir: str) -> dict:
             continue
         fsh = _Canvas()
         _draw_flat_pattern(fsh, i, part, shapes.get(part["name"]),
-                           with_isometric=False)
+                           with_isometric=False, file_name=report["file"])
         fpath = os.path.join(out_dir,
                              flat_image_name(stem, part["name"], i))
         fsh.image(fsh.y).save(fpath)
