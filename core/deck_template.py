@@ -136,10 +136,12 @@ def _fill(prs, shape, paras, *, is_title=False, bullets=False, bold_first=False)
     w, h = (shape.width or 0) / 914400, (shape.height or 0) / 914400
     if w <= 0.3 or h <= 0.2:
         return
-    base = _base_pt(prs, shape, is_title)
+    own = shape.is_placeholder
+    # a plain text box has no template size: start from a readable one and always set it
+    base = _base_pt(prs, shape, is_title) if own else 22.0
     size = D.fit_size(paras, w - 0.2, h - 0.1, _sizes(base),
                       indent_in=0.4 if bullets else 0.0, gap_pt=6 if bullets else 0)
-    if size < round(base):
+    if not own or size < round(base):
         for p in tf.paragraphs:
             for r in p.runs:
                 r.font.size = Pt(size)

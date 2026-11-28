@@ -586,7 +586,9 @@ def _sat(h: str) -> float:
 def _reference_from(fonts: dict, colors: dict, base: dict) -> dict:
     ranked = sorted(colors.items(), key=lambda kv: -kv[1])
     colourful = [c for c, _ in ranked if _sat(c) > 0.25 and 0.08 < _lum(c) < 0.9]
-    darks = [c for c, _ in ranked if _lum(c) < 0.3]
+    # text colour: dark and not itself the accent
+    darks = [c for c, _ in ranked if _lum(c) < 0.3 and c not in colourful]
+    darks = darks or [c for c, _ in ranked if _lum(c) < 0.2]
     font = max(fonts, key=fonts.get) if fonts else ""
     prof = dict(base)
     prof.update({"mode": "reference", "confidence": "best effort",

@@ -107,7 +107,8 @@ def write_blocks(doc, blocks: list) -> None:
             st = _style(doc, "List Bullet" if t == "bullets" else "List Number")
             fallback = None if st is not None else _style(doc, "List Paragraph")
             for x in b["items"]:
-                number += 1
+                if t == "numbered":
+                    number += 1
                 prefix = "" if st is not None else ("•  " if t == "bullets" else f"{number}. ")
                 _para(doc, x, st or fallback, prefix)
         elif t == "code":

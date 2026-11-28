@@ -340,9 +340,13 @@ def choose(ext: str, request: str, attachments=None) -> tuple[dict | None, list]
         if role == "template":
             notes.append(f"{att['name']} is a {prof.get('kind')} template, but the file "
                          f"asked for is {kind}, so it was not used.")
-    entries = [e for e in _load() if e["kind"] == kind]
+    everything = _load()
+    entries = [e for e in everything if e["kind"] == kind]
     low = (request or "").lower()
-    pick = next((e for e in entries if e["name"].lower() in low), None)
+    # named in the request: its own kind, or a style example of any kind
+    pick = next((e for e in everything
+                 if (e["kind"] == kind or e["mode"] == "reference")
+                 and re.search(r"(?<!\w)" + re.escape(e["name"].lower()) + r"(?!\w)", low)), None)
     if pick is None:
         pick = next((e for e in entries if e.get("default")), None)
     if pick is None and len(entries) == 1:
