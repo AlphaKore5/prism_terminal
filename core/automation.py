@@ -7851,6 +7851,13 @@ def run(routing: dict, cfg: dict, attachments=None, on_event=None,
                         if i is not None} | set(machine_stages)
     for _i, (_st, _an, _qs) in enumerate(stages):
         _cfg = A.resolve_agent(_st, _an) or {}
+        if _SS.is_session(driver):
+            # On Prism's server the file is built by Prism (core/filespec), not
+            # by the site this tool name stands for, so what the site can
+            # "produce" no longer decides whether a step may owe a file. Left
+            # in, a fresh config's text-only default writer (Jasper) meant a
+            # "make a deck / Excel" request ended with no file.
+            _cfg = {k: v for k, v in _cfg.items() if k != "produces"}
         _planned = routing.get(_st)
         _k = _contract.for_stage(
             _st, _planned.get("kind", "") if isinstance(_planned, dict) else "",

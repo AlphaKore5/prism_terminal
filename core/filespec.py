@@ -68,6 +68,10 @@ or, when it cannot make the file (it needs something the person has not given):
                  "rows": [["Tray", "Done"], ["Clamp", "Pending"]]},
                 {"type": "code", "text": "make all"}]}
 
+A SLIDE DECK (type "pptx") carries "slides" instead; its contract is the
+docstring of core/deck.py (layouts title, bullets, two_column, table, chart,
+image; speaker notes; every list capped). Built locally with python-pptx.
+
 Any file may carry the other shape too (a docx may have "sheets": its sheets
 print as tables; an xlsx built from "blocks" gets one sheet per table).
 
@@ -108,7 +112,7 @@ MAX_TEXT_CHARS = 20_000
 MAX_NAME_CHARS = 80
 MAX_PROBLEMS = 8                      # shown to the model per rejection
 
-FILE_TYPES = ("xlsx", "csv", "docx", "pdf", "md", "txt")
+FILE_TYPES = ("xlsx", "csv", "docx", "pdf", "md", "txt", "pptx")
 SHEET_TYPES = ("xlsx", "csv")
 COLUMN_TYPES = ("text", "number", "currency", "date", "percent")
 NUMERIC = ("number", "currency", "percent")
@@ -432,6 +436,15 @@ def validate(spec, stored: bool = False) -> dict:
             bad.append(f"{fp}: {e}")
             continue
         entry: dict = {"name": name, "type": type_}
+        if type_ == "pptx":
+            from . import deck                          # noqa: PLC0415
+            n_bad = len(bad)
+            entry["slides"] = deck.validate_slides(f.get("slides"), bad)
+            entry["footer"] = deck.validate_footer(f.get("footer"), bad)
+            if len(bad) > n_bad:
+                bad[n_bad:] = [f"{fp}: {b}" for b in bad[n_bad:]]
+            out_files.append(entry)
+            continue
         sheets, blocks = f.get("sheets"), f.get("blocks")
         if type_ in SHEET_TYPES and not sheets and not blocks:
             bad.append(f"{fp}: a {type_} file needs \"sheets\"")
@@ -827,7 +840,10 @@ def _render_file(entry: dict, out_dir: str) -> str:
                 z.writestr(member + ".csv", render_csv(sh))
         return path
     path = _unique_path(out_dir, stem, _EXT_OF_TYPE[type_])
-    if type_ == "xlsx":
+    if type_ == "pptx":
+        from . import deck                              # noqa: PLC0415
+        deck.write_pptx(entry, path)
+    elif type_ == "xlsx":
         _write_xlsx(entry, path)
     elif type_ == "docx":
         _write_docx(entry, path)
@@ -905,6 +921,8 @@ def convertible_to(path: str) -> list[str]:
         entry = load_entry(path)
     except FileSpecError:
         return []
+    if entry["type"] == "pptx":
+        return []                       # a deck has no table or text to convert
     out = [".pdf", ".docx"]
     try:
         _sheets_of(entry)
@@ -922,9 +940,11 @@ def convert(path: str, ext: str, out_dir: str = "") -> dict:
     if not ext.startswith("."):
         ext = "." + ext
     type_ = ext[1:]
-    if type_ not in FILE_TYPES:
-        raise FileSpecError(f"{ext} is not a format Prism can make")
+    if type_ not in FILE_TYPES or type_ == "pptx":
+        raise FileSpecError(f"{ext} is not a format Prism can convert to")
     entry = dict(load_entry(path))
+    if entry["type"] == "pptx":
+        raise FileSpecError("a slide deck cannot be converted to another format")
     entry["type"] = type_
     out_dir = out_dir or os.path.dirname(os.path.abspath(path))
     os.makedirs(out_dir, exist_ok=True)
@@ -1048,7 +1068,23 @@ A DOCUMENT file (type "docx", "pdf", "md" or "txt"):
             {"type": "table", "columns": ["Item", "Status"], "rows": [["Tray", "Done"]]},
             {"type": "code", "text": "..."}]}
 
-File names are plain names (no folders, no ".."), at most 80 characters; the extension is added for you. Make the file the person asked for, with the format they named; if they named none, use xlsx for a table of data and docx for writing."""
+A SLIDE DECK file (type "pptx"):
+{"name": "Q3 results", "type": "pptx", "footer": "Acme Ltd",
+ "slides": [
+  {"layout": "title", "title": "Q3 results", "subtitle": "Finance review", "notes": "what to say"},
+  {"layout": "bullets", "title": "Highlights", "bullets": ["Revenue up 12%", "Two new plants"]},
+  {"layout": "two_column", "title": "Plan vs actual",
+   "left": {"heading": "Plan", "bullets": ["..."]}, "right": {"heading": "Actual", "bullets": ["..."]}},
+  {"layout": "table", "title": "Orders", "columns": ["Item", "Qty"], "rows": [["Tray", "10"]]},
+  {"layout": "chart", "title": "Revenue", "chart": {"kind": "bar", "categories": ["Q1", "Q2"],
+   "series": [{"name": "Revenue", "values": [10, 12.5]}]}},
+  {"layout": "image", "title": "Site", "caption": "Photo of the new plant", "bullets": ["optional"]}]}
+- layout is title, bullets, two_column, table, chart or image. Start with a title slide, then one idea per slide; "notes" (speaker notes) is optional on any slide.
+- Limits that keep text on the slide: title 90 characters; at most 8 bullets of 200 characters (two_column: 6 of 140 per side; image: 5); table at most 6 columns and 10 rows of 60-character cells (split longer tables over two slides); chart kind bar, line or pie, at most 12 categories and 4 series (pie: exactly 1), values are real JSON numbers; at most 40 slides.
+- Plain text only (no Markdown, no bullet characters, no line breaks inside a bullet). An image slide is an empty labelled frame (caption says what picture goes there); never invent a picture, a number or a quote the person did not give; leave a table cell "" when unknown.
+- Keep the person's own language and script (Hindi, Gujarati, ...) exactly. If they gave a number of slides, make exactly that many.
+
+File names are plain names (no folders, no ".."), at most 80 characters; the extension is added for you. Make the file the person asked for, with the format they named; if they named none, use xlsx for a table of data and docx for writing. A presentation, deck or slides is always type pptx."""
 
 
 @dataclass
