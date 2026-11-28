@@ -457,7 +457,8 @@ _BULLET = re.compile(r"^\s*[-*•]\s+(.*)$")
 
 
 def document_from_text(text: str, out_dir: str, stem: str,
-                       ext: str = ".docx") -> tuple[str, str]:
+                       ext: str = ".docx",
+                       design: dict | None = None) -> tuple[str, str]:
     """Write a step's chat answer out as a real document.
 
     The honest fallback for the case this module was written for: the person
@@ -508,8 +509,21 @@ def document_from_text(text: str, out_dir: str, stem: str,
             ext = ".docx"
     if ext in ("", ".docx", ".pdf"):
         try:
-            path = _write_docx(text, os.path.join(out_dir, stem + ".docx"))
-            note = "Prism saved the step's own text as a Word document"
+            path = os.path.join(out_dir, stem + ".docx")
+            used = ""
+            if ext != ".pdf" and design and design.get("kind_wanted") == "docx":
+                try:
+                    from . import docx_template             # noqa: PLC0415
+                    if design["mode"] == "template":
+                        docx_template.build(_blocks_of_text(text), stem, path, design)
+                    else:
+                        _write_docx(text, path, design["profile"])
+                    used = f" using {design['name']}"
+                except Exception:                            # noqa: BLE001
+                    pass                # the plain document below still lands
+            if not used:
+                _write_docx(text, path)
+            note = "Prism saved the step's own text as a Word document" + used
             if ext == ".pdf":
                 note += " (a PDF can't be made on this computer)"
             return path, note
@@ -583,7 +597,25 @@ def _write_xlsx(text: str, path: str) -> str:
     return path
 
 
-def _write_docx(text: str, path: str) -> str:
+def _blocks_of_text(text: str) -> list:
+    """The three shapes _write_docx reads, as filespec blocks."""
+    out: list = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        head, bullet = _HEADING.match(line), _BULLET.match(line)
+        if head:
+            out.append({"type": "heading", "level": len(head.group(1)),
+                        "text": head.group(2).strip()})
+        elif bullet:
+            out.append({"type": "bullets", "items": [bullet.group(1).strip()]})
+        else:
+            out.append({"type": "paragraph", "text": line})
+    return out
+
+
+def _write_docx(text: str, path: str, reference: dict | None = None) -> str:
     """Markdown-ish chat text into a Word file with real headings.
 
     Not a Markdown renderer — deliberately. What arrives is what a chat tool
@@ -593,6 +625,9 @@ def _write_docx(text: str, path: str) -> str:
     """
     from docx import Document                       # noqa: PLC0415
     doc = Document()
+    if reference:
+        from . import docx_template                 # noqa: PLC0415
+        docx_template.apply_reference(doc, reference)
     for raw in text.splitlines():
         line = raw.rstrip()
         if not line.strip():

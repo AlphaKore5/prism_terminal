@@ -103,6 +103,8 @@ def _attachment_blocks(attachments) -> list[dict]:
             break
         if not isinstance(a, dict) or a.get("kind") not in ("image", "pdf"):
             continue
+        if a.get("role") in ("template", "reference", "template_error"):
+            continue                    # a template's bytes never leave this computer
         path = a.get("path") or ""
         try:
             if not os.path.isfile(path) or os.path.getsize(path) > _MAX_ATTACH_BYTES:

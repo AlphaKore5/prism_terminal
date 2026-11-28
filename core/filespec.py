@@ -787,10 +787,13 @@ def to_text(entry: dict) -> str:
     return "\n\n".join(out) + "\n"
 
 
-def _write_docx(entry: dict, path: str):
+def _write_docx(entry: dict, path: str, reference: dict | None = None):
     from docx import Document                           # noqa: PLC0415
     from docx.shared import Pt                          # noqa: PLC0415
     doc = Document()
+    if reference:
+        from . import docx_template                     # noqa: PLC0415
+        docx_template.apply_reference(doc, reference)
     for b in _blocks_of(entry):
         t = b["type"]
         if t == "heading":
@@ -822,9 +825,22 @@ def _write_docx(entry: dict, path: str):
     doc.save(path)
 
 
-def _render_file(entry: dict, out_dir: str) -> str:
+def _build_on_template(entry: dict, path: str, design: dict):
+    """The deck or document built from the customer's own file."""
+    if entry["type"] == "pptx":
+        from . import deck_template                     # noqa: PLC0415
+        deck_template.build(entry, path, design)
+    else:
+        from . import docx_template                     # noqa: PLC0415
+        docx_template.build(_blocks_of(entry), entry["name"], path, design)
+
+
+def _render_file(entry: dict, out_dir: str, design: dict | None = None) -> str:
     """Write one validated file entry. Returns the path (a .zip for a
-    several-sheet CSV)."""
+    several-sheet CSV). `design` is a template or style example chosen by
+    core/templates.choose(); it applies only to a file of its own kind, and a
+    template that cannot be built on leaves a note in design["failed"] and the
+    file is made in Prism's neutral look instead."""
     type_, stem = entry["type"], entry["name"]
     if type_ == "csv":
         sheets = _sheets_of(entry)
@@ -840,9 +856,25 @@ def _render_file(entry: dict, out_dir: str) -> str:
                 z.writestr(member + ".csv", render_csv(sh))
         return path
     path = _unique_path(out_dir, stem, _EXT_OF_TYPE[type_])
+    reference = None
+    if design and design.get("kind_wanted") == type_:
+        if design["mode"] == "template":
+            try:
+                _build_on_template(entry, path, design)
+                design["used"] = True
+                return path
+            except Exception as e:                       # noqa: BLE001
+                design["failed"] = (f"Your template \"{design['name']}\" could not be "
+                                    f"used ({type(e).__name__}), so Prism's plain look "
+                                    "was used instead.")
+        else:
+            reference = design["profile"]
+            design["used"] = True
     if type_ == "pptx":
         from . import deck                              # noqa: PLC0415
-        deck.write_pptx(entry, path)
+        deck.write_pptx(entry, path, *([deck.theme_from_profile(reference)] if reference else []))
+    elif type_ == "docx" and reference:
+        _write_docx(entry, path, reference)
     elif type_ == "xlsx":
         _write_xlsx(entry, path)
     elif type_ == "docx":
@@ -867,7 +899,7 @@ def _record(path: str, entry: dict) -> dict:
             "_site_name": os.path.basename(path)}
 
 
-def render(spec: dict, out_dir: str) -> list[dict]:
+def render(spec: dict, out_dir: str, design: dict | None = None) -> list[dict]:
     """Validate and write every file of `spec` into `out_dir`. Returns one
     record per file: {"path","name","type","kind","size","spec",...}. A
     renderer failure raises FileSpecError (so it can be sent back to the model
@@ -877,7 +909,7 @@ def render(spec: dict, out_dir: str) -> list[dict]:
     made: list[dict] = []
     for entry in spec["files"]:
         try:
-            path = _render_file(entry, out_dir)
+            path = _render_file(entry, out_dir, design)
         except FileSpecError:
             raise
         except ImportError as e:
@@ -886,7 +918,10 @@ def render(spec: dict, out_dir: str) -> list[dict]:
         except Exception as e:                           # noqa: BLE001
             raise FileSpecError(f"{entry['name']} could not be built: "
                                 f"{type(e).__name__}: {e}") from e
-        made.append(_record(path, entry))
+        record = _record(path, entry)
+        if design and design.get("used") and design.get("kind_wanted") == entry["type"]:
+            record["template"] = design["name"]
+        made.append(record)
     return made
 
 
@@ -1127,7 +1162,7 @@ def _first_turn(task_text: str, context: str, ext_hint: str) -> str:
 def run_file_tool(ai_chat: Callable, task_text: str, attachments_context: str = "",
                   max_turns: int = 3, *, out_dir: str, role: str = "writer",
                   addon: str = "core", feature: str = "file_tool",
-                  ext: str = "") -> ToolResult:
+                  ext: str = "", design: dict | None = None) -> ToolResult:
     """Ask the model to call create_file; validate and render what it sends;
     on a rejection send the exact reason back (same conversation, history
     replayed and capped like ServerSession) until `max_turns`.
@@ -1143,14 +1178,16 @@ def run_file_tool(ai_chat: Callable, task_text: str, attachments_context: str = 
     `ai_chat` (server refused, offline) propagates -- its words are already
     customer copy.
     """
+    from . import templates                              # noqa: PLC0415
     from .server_session import replay_prompt            # noqa: PLC0415
+    system = SYSTEM_PROMPT + templates.system_addendum(design)
     ext_hint = (ext or "").lstrip(".")
     result = ToolResult()
     turns: list[tuple[str, str]] = []
     prompt = _first_turn(task_text, attachments_context, ext_hint)
     declined = ""
     for n in range(1, max(1, int(max_turns)) + 1):
-        reply = ai_chat(role, replay_prompt(turns, prompt), system=SYSTEM_PROMPT,
+        reply = ai_chat(role, replay_prompt(turns, prompt), system=system,
                         json_mode=True, addon=addon, feature=feature)
         result.turns = n
         turns.append(("USER", prompt))
@@ -1162,7 +1199,7 @@ def run_file_tool(ai_chat: Callable, task_text: str, attachments_context: str = 
                 result.message = declined or _NO_FILE
                 result.error = "declined"
                 return result
-            made = render(data, out_dir)
+            made = render(data, out_dir, design)
             if isinstance(data, dict):
                 result.message = str(data.get("message") or "").strip()
             result.ok, result.files, result.error = True, made, ""
@@ -1179,7 +1216,7 @@ def run_file_tool(ai_chat: Callable, task_text: str, attachments_context: str = 
         type_ = type_ if type_ in FILE_TYPES else "xlsx"
         data = spec_from_markdown_table(source, "Table", type_)
         try:
-            made = render(data, out_dir) if data else []
+            made = render(data, out_dir, design) if data else []
         except FileSpecError:
             made = []
         if made:

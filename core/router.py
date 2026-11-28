@@ -803,8 +803,10 @@ def _attached_line(attachments) -> str:
     """What is really attached, in a line the brief step cannot misread. The
     brief was inventing attachments ("incorporate the attached cultural study
     excerpts") from a request that only MENTIONED a study."""
-    names = [str(a.get("name") or "").strip() for a in (attachments or [])
-             if isinstance(a, dict)]
+    names = [str(a.get("name") or "").strip()
+             + (" (a template/style example, not content)"
+                if a.get("role") in ("template", "reference", "template_error") else "")
+             for a in (attachments or []) if isinstance(a, dict)]
     names = [n for n in names if n]
     if names:
         return "Files the user attached: " + ", ".join(names) + ".\n"
@@ -1508,6 +1510,10 @@ def route(query: str, cfg: dict, attachments: list | None = None) -> dict:
     if not api_key:
         raise ValueError("No Groq API key configured. Run /key to add one.")
 
+    # An attached template is never content: decided before anything is written.
+    from . import templates
+    templates.mark_roles(attachments, query)
+
     # Pass 1 — enrichment: expand the raw ask into a professional task brief.
     model = cfg.get("model", "llama-3.3-70b-versatile")
     brief = ""
@@ -1580,7 +1586,8 @@ def route(query: str, cfg: dict, attachments: list | None = None) -> dict:
                 "generated for the reel")
     # Before the skills pass, so a skill is only ever offered a stage that
     # is actually going to run.
-    if apply_boq_file_guardrail(query, routing, agents, attachments):
+    if apply_boq_file_guardrail(query, routing, agents,
+                                templates.split(attachments)[0]):
         ui.info("🛡️  guardrail: a BOQ/BOM from an attached file is one "
                 "document step, not a plan")
     # Surface the enrichment brief so the UI can show the full transformation

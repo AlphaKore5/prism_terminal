@@ -7,6 +7,9 @@ repair turn); `write_pptx` builds the file with python-pptx. No network, no
 template file is read: the look comes from a `Theme`, and the one place a
 customer's own template will plug in later is `_new_presentation`.
 
+A customer's own .pptx is built by core/deck_template.py instead (it reuses
+this schema, plus an optional "template_layout" per slide).
+
 THE DECK CONTRACT (inside a filespec file of type "pptx")
 
     {"name": "Q3 results", "type": "pptx", "footer": "Acme Ltd",      (footer optional)
@@ -38,7 +41,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 LAYOUTS = ("title", "bullets", "two_column", "table", "chart", "image")
 CHART_KINDS = ("bar", "line", "pie")
@@ -172,6 +175,10 @@ def _validate_slide(s, i: int, bad: list):
                   required=False, multiline=True)
     if notes:
         out["notes"] = notes
+    wanted = _text(s.get("template_layout"), f"{w}.template_layout", 80, bad,
+                   required=False)
+    if wanted:                       # only read when a customer template is used
+        out["template_layout"] = wanted
     if lay == "title":
         out["subtitle"] = _text(s.get("subtitle"), f"{w}.subtitle",
                                 MAX_SUBTITLE, bad, required=False)
@@ -614,6 +621,25 @@ def _slide_image(prs, theme, s, footer, n):
 _BUILDERS = {"title": _slide_title, "bullets": _slide_bullets,
              "two_column": _slide_two_column, "table": _slide_table,
              "chart": _slide_chart, "image": _slide_image}
+
+
+def theme_from_profile(prof: dict) -> Theme:
+    """A Theme from a style example's profile (templates "reference" mode):
+    the example's font and colours on Prism's own layout. Best effort: anything
+    the example did not show keeps the neutral default."""
+    st = (prof or {}).get("style") or {}
+    changes: dict = {}
+    if st.get("font"):
+        changes["font"] = st["font"]
+    accent = st.get("accent")
+    if accent:
+        changes["accent"] = accent
+        extra = [c for c in st.get("accents", []) if c != accent]
+        changes["series"] = tuple([accent] + extra + list(DEFAULT_THEME.series))[:12]
+    ink = st.get("ink")
+    if ink and ink != "000000":
+        changes["ink"] = changes["cover_background"] = ink
+    return replace(DEFAULT_THEME, **changes)
 
 
 def write_pptx(entry: dict, path: str, theme: Theme = DEFAULT_THEME) -> None:
