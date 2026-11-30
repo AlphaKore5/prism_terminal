@@ -80,28 +80,56 @@ _BY_STAGE = {
 }
 
 #: A format named as the thing to RECEIVE. Unambiguous format words match on
-#: their own; "excel" and "word" only when a file noun follows, because both
-#: are ordinary English ("make them excel at sales", "in a word"). Matched on
-#: word edges, never as substrings: the first version matched "excel" inside
-#: "excellent" and "pdf" inside "summarise the attached PDF", which turned
-#: ordinary writing steps into file steps and wrote Word documents nobody
-#: had asked for.
+#: their own; "excel" and "word" only when a file noun follows (or, for
+#: "excel"/"word" after in/as/into, see _FILE_REQUEST), because both are
+#: ordinary English ("make them excel at sales", "in a word"). "deck",
+#: "slides" and "presentation" are ordinary English too, so they only count
+#: after a verb that asks for one (pattern 3) and never after for/during/at.
+#: Matched on word edges, never as substrings: the first version matched
+#: "excel" inside "excellent" and "pdf" inside "summarise the attached PDF",
+#: which turned ordinary writing steps into file steps.
+_OFFICE_NOUN = (r"(?:files?|documents?|docs?|sheets?|spreadsheets?|workbooks?"
+                r"|formats?|tables?|quotations?|quotes?|invoices?|reports?"
+                r"|templates?|trackers?|budgets?|estimates?|lists?|summar(?:y|ies)"
+                r"|letters?|proposals?|contracts?|agreements?|data|charts?"
+                r"|schedules?|plans?|registers?|logs?|statements?|checklists?"
+                r"|forms?|datasheets?|resumes?|cvs?|bills?|orders?|offers?)")
+_WORD_NOUN = (r"(?:files?|documents?|docs?|formats?|quotations?|quotes?"
+              r"|invoices?|reports?|templates?|letters?|proposals?|contracts?"
+              r"|agreements?|resumes?|cvs?|datasheets?)")
+_DECK = (r"(?:(?:slide\s*)?decks?|pitch\s+decks?|presentations?|slide\s*shows?"
+         r"|slides?)(?!\s+(?:skills?|tips?|software|tools?|style|training"
+         r"|coach\w*|anxiety|room|template|theme))")
 _FMT = (r"(?<![A-Za-z0-9])(?P<fmt>\.?(?:docx|doc|pdf|xlsx|xls|csv|pptx|ppt)\b"
-        r"|powerpoint\b|spreadsheet\b"
-        r"|(?:excel|word)\s+(?:file|document|doc|sheet|spreadsheet|workbook"
-        r"|format)\b)")
+        r"|powerpoint\b|spreadsheet\b|" + _DECK + r"\b"
+        r"|(?:ms\s+|microsoft\s+)?excel\s+" + _OFFICE_NOUN + r"\b"
+        r"|(?:ms\s+|microsoft\s+)?word\s+" + _WORD_NOUN + r"\b)")
 
 #: Request shapes:
-#:   "in .docx", "as a PDF", "into a word document"
+#:   "in .docx", "as a PDF", "into a word document", "in Excel", "in MS Word"
 #:   "DOCX document", "pdf report", "csv export"
-#:   "make a pdf", "create an excel sheet of the leads", "send me a docx"
+#:   "make a pdf", "create an excel sheet of the leads", "send me a docx",
+#:   "make an Excel quotation", "build a 5-slide deck", "make me a PPT"
 _FILE_REQUEST = [re.compile(p, re.I) for p in (
     r"\b(?:in|as|into)\s+(?:an?\s+)?" + _FMT,
+    # "in Excel", "as Excel", "in MS Word": no article, so "in a word" and
+    # "to excel at" stay ordinary English.
+    r"\b(?:in|as|into)\s+(?P<fmt>(?:(?:ms|microsoft)\s+)?(?:excel|word)\b"
+    r"(?![\w'’-])(?!\s+(?:at|in|on|with|to|from|for|of|by)\b))",
     _FMT + r"\s+(?:file|document|doc|sheet|version|format|copy|report"
            r"|export)\b",
     r"\b(?:make|create|generate|produce|build|prepare|export|give|send"
-    r"|convert)\b[^.?!\n]{0,30}?" + _FMT,
+    r"|convert|draft|design|put together|write|need|want)\b[^.?!\n]{0,30}?"
+    + _FMT,
 )]
+
+#: A deck word is a request only when something asks for one; these words
+#: before it mean it is the occasion, not the file ("slides for the meeting"
+#: is still a request, "prepare for a presentation" is not).
+_NOT_OUTPUT_BEFORE = {"for", "during", "after", "before", "at", "about", "of",
+                      "on"}
+_DECK_KEYS = {"deck", "decks", "slide", "slides", "slideshow", "slideshows",
+              "presentation", "presentations", "pitch"}
 
 #: Asking for a download without naming a format.
 _DOWNLOAD_REQUEST = re.compile(
@@ -113,12 +141,65 @@ _DOWNLOAD_REQUEST = re.compile(
 #: "the attached PDF", "this spreadsheet", "your deck".
 _INPUT_BEFORE = {"the", "this", "that", "these", "those", "attached",
                  "uploaded", "given", "provided", "your", "my", "our", "his",
-                 "her", "their", "its", "existing", "above", "same"}
+                 "her", "their", "its", "existing", "above", "same",
+                 "इस", "यह", "ये", "उस", "અટૅચ", "આ", "એ", "इन"}
 
 _EXT_OF = {"docx": ".docx", "doc": ".docx", "word": ".docx", "pdf": ".pdf",
            "xlsx": ".xlsx", "xls": ".xlsx", "excel": ".xlsx",
            "spreadsheet": ".xlsx", "csv": ".csv", "pptx": ".pptx",
-           "ppt": ".pptx", "powerpoint": ".pptx"}
+           "ppt": ".pptx", "powerpoint": ".pptx", "deck": ".pptx",
+           "decks": ".pptx", "slide": ".pptx", "slides": ".pptx",
+           "slideshow": ".pptx", "presentation": ".pptx",
+           "presentations": ".pptx", "pitch": ".pptx"}
+
+# Hindi, Gujarati and Hinglish. People type the format word (in either script)
+# and a make/give verb in the same sentence, in any order, so a request is: a
+# format word and a verb in one sentence, and the format not being the thing
+# being summarised ("PDF का सारांश बनाओ", "pdf se excel banao").
+_INDIC_FMT = {
+    ".xlsx": r"एक्सेल|एक्सल|એક્સેલ|એક્સલ|exel",
+    ".pptx": r"पीपीटी|पावरपॉइंट|पावर\s?पॉइन्ट|प्रेज़?ें?टेशन|प्रेजेंटेशन|स्लाइड|"
+             r"પીપીટી|પાવર\s?પોઇન્ટ|પાવર\s?પોઈન્ટ|પ્રેઝન્ટેશન|પ્રેઝેન્ટેશન|સ્લાઇડ",
+    ".docx": r"वर्ड|વર્ડ",
+    ".pdf": r"पीडीएफ|પીડીએફ",
+    ".csv": r"सीएसवी|સીએસવી",
+}
+_INDIC_VERB = re.compile(
+    r"बना|तैयार|भेज|चाहिए|चाहिये|दीजिए|दीजिये|दो(?![ऀ-ॿ])|दें(?![ऀ-ॿ])|"
+    r"બનાવ|તૈયાર|મોકલ|જોઈએ|આપો|આપ(?![઀-૿])|"
+    r"\b(?:bana\w*|tayyar|taiyar|bhej\w*|chahiye|chahie)\b", re.I)
+_INDIC_OF = re.compile(r"^(?:का|की|के|से|ka|ki|ke|se|નો|ની|નું|ના|થી)$", re.I)
+_SENTENCE = re.compile(r"[.?!।\n]+")
+
+
+def _indic_formats(text: str) -> list[tuple[int, str]]:
+    found = []
+    pos = 0
+    for sentence in _SENTENCE.split(text):
+        start = text.find(sentence, pos) if sentence else pos
+        pos = start + len(sentence)
+        if not sentence.strip() or not _INDIC_VERB.search(sentence):
+            continue
+        hits = []
+        for ext, pat in _INDIC_FMT.items():
+            hits += [(m.start(), m.end(), ext)
+                     for m in re.finditer(pat, sentence)]
+        for kw, ext in (("excel", ".xlsx"), ("ppt", ".pptx"), ("pptx", ".pptx"),
+                        ("powerpoint", ".pptx"), ("presentation", ".pptx"),
+                        ("slides", ".pptx"), ("pdf", ".pdf"), ("docx", ".docx"),
+                        ("word", ".docx"), ("csv", ".csv")):
+            hits += [(m.start(), m.end(), ext) for m in
+                     re.finditer(r"(?<![A-Za-z0-9])" + kw + r"(?![A-Za-z0-9])",
+                                 sentence, re.I)]
+        for a, b, ext in hits:
+            before = sentence[:a].split()
+            after = sentence[b:].split()
+            if before and before[-1].strip(",:;") in _INPUT_BEFORE:
+                continue
+            if after and _INDIC_OF.match(after[0].strip(",:;")):
+                continue        # "PDF का सारांश", "pdf se ...": that is the input
+            found.append((start + a, ext))
+    return sorted(found)
 
 
 def _requested_formats(query: str) -> list[str]:
@@ -136,9 +217,21 @@ def _requested_formats(query: str) -> list[str]:
             if (before and before[-1].lower().strip(".,:;") in _INPUT_BEFORE
                     and not says_output):
                 continue            # "the attached PDF" is what they gave you
-            key = m.group("fmt").split()[0].lower().lstrip(".")
+            words = re.sub(r"^\.", "", re.sub(r"(?i)^(?:ms|microsoft)\s+", "",
+                                              m.group("fmt").lower())).split()
+            key = re.sub(r"s$", "", words[0]) if words[0] in (
+                "slides", "decks") else words[0]
+            if key in _DECK_KEYS or key == "slide":
+                if {w.lower().strip(".,:;") for w in before[-4:]} & _NOT_OUTPUT_BEFORE:
+                    continue        # "prepare for a presentation", "tips for a better deck"
+                key = "deck"
             found.append((m.start("fmt"), key))
-    return [key for _pos, key in sorted(found)]
+    found += [(pos, ext.lstrip(".")) for pos, ext in _indic_formats(text)]
+    # The same format word can be seen by two patterns; keep each place once.
+    seen: dict[int, str] = {}
+    for pos, key in found:
+        seen.setdefault(pos, key)
+    return [key for _pos, key in sorted(seen.items())]
 
 
 def clean(kind: str) -> str:
@@ -339,7 +432,7 @@ def wanted_ext(query: str) -> str:
 #: What Prism can write itself from a step's text, if the tool will not.
 #: A spreadsheet or a deck built by guessing at the structure of prose would
 #: be a worse deliverable than an honest "not produced".
-_WRITABLE = ("", ".docx", ".pdf", ".xlsx", ".md", ".csv", ".txt")
+_WRITABLE = ("", ".docx", ".pdf", ".xlsx", ".md", ".csv", ".txt", ".pptx")
 
 
 def can_write(ext: str) -> bool:
@@ -352,7 +445,7 @@ def wants_structured(ext: str, text: str = "") -> bool:
     document when the text it would be made from holds a table. Plain prose
     stays on the Markdown path."""
     from . import filespec                                  # noqa: PLC0415
-    if ext in (".xlsx", ".csv"):
+    if ext in (".xlsx", ".csv", ".pptx"):
         return True
     return ext in (".docx", ".pdf") and filespec.has_markdown_table(text)
 
@@ -364,7 +457,8 @@ _BULLET = re.compile(r"^\s*[-*•]\s+(.*)$")
 
 
 def document_from_text(text: str, out_dir: str, stem: str,
-                       ext: str = ".docx") -> tuple[str, str]:
+                       ext: str = ".docx",
+                       design: dict | None = None) -> tuple[str, str]:
     """Write a step's chat answer out as a real document.
 
     The honest fallback for the case this module was written for: the person
@@ -379,8 +473,8 @@ def document_from_text(text: str, out_dir: str, stem: str,
     the text itself is already saved in the run.
     """
     text = (text or "").strip()
-    if not text or not can_write(ext):
-        return "", ""
+    if not text or not can_write(ext) or ext == ".pptx":
+        return "", ""           # a deck guessed from prose would be a worse file than none
     if ext == ".csv":
         # CSV is data: only a real table in the text, made through the spec so
         # it gets the BOM and the formula guard (core/filespec.py).
@@ -415,8 +509,21 @@ def document_from_text(text: str, out_dir: str, stem: str,
             ext = ".docx"
     if ext in ("", ".docx", ".pdf"):
         try:
-            path = _write_docx(text, os.path.join(out_dir, stem + ".docx"))
-            note = "Prism saved the step's own text as a Word document"
+            path = os.path.join(out_dir, stem + ".docx")
+            used = ""
+            if ext != ".pdf" and design and design.get("kind_wanted") == "docx":
+                try:
+                    from . import docx_template             # noqa: PLC0415
+                    if design["mode"] == "template":
+                        docx_template.build(_blocks_of_text(text), stem, path, design)
+                    else:
+                        _write_docx(text, path, design["profile"])
+                    used = f" using {design['name']}"
+                except Exception:                            # noqa: BLE001
+                    pass                # the plain document below still lands
+            if not used:
+                _write_docx(text, path)
+            note = "Prism saved the step's own text as a Word document" + used
             if ext == ".pdf":
                 note += " (a PDF can't be made on this computer)"
             return path, note
@@ -490,7 +597,25 @@ def _write_xlsx(text: str, path: str) -> str:
     return path
 
 
-def _write_docx(text: str, path: str) -> str:
+def _blocks_of_text(text: str) -> list:
+    """The three shapes _write_docx reads, as filespec blocks."""
+    out: list = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        head, bullet = _HEADING.match(line), _BULLET.match(line)
+        if head:
+            out.append({"type": "heading", "level": len(head.group(1)),
+                        "text": head.group(2).strip()})
+        elif bullet:
+            out.append({"type": "bullets", "items": [bullet.group(1).strip()]})
+        else:
+            out.append({"type": "paragraph", "text": line})
+    return out
+
+
+def _write_docx(text: str, path: str, reference: dict | None = None) -> str:
     """Markdown-ish chat text into a Word file with real headings.
 
     Not a Markdown renderer — deliberately. What arrives is what a chat tool
@@ -500,6 +625,9 @@ def _write_docx(text: str, path: str) -> str:
     """
     from docx import Document                       # noqa: PLC0415
     doc = Document()
+    if reference:
+        from . import docx_template                 # noqa: PLC0415
+        docx_template.apply_reference(doc, reference)
     for raw in text.splitlines():
         line = raw.rstrip()
         if not line.strip():

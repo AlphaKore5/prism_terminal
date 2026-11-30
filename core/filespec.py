@@ -68,6 +68,10 @@ or, when it cannot make the file (it needs something the person has not given):
                  "rows": [["Tray", "Done"], ["Clamp", "Pending"]]},
                 {"type": "code", "text": "make all"}]}
 
+A SLIDE DECK (type "pptx") carries "slides" instead; its contract is the
+docstring of core/deck.py (layouts title, bullets, two_column, table, chart,
+image; speaker notes; every list capped). Built locally with python-pptx.
+
 Any file may carry the other shape too (a docx may have "sheets": its sheets
 print as tables; an xlsx built from "blocks" gets one sheet per table).
 
@@ -108,7 +112,7 @@ MAX_TEXT_CHARS = 20_000
 MAX_NAME_CHARS = 80
 MAX_PROBLEMS = 8                      # shown to the model per rejection
 
-FILE_TYPES = ("xlsx", "csv", "docx", "pdf", "md", "txt")
+FILE_TYPES = ("xlsx", "csv", "docx", "pdf", "md", "txt", "pptx")
 SHEET_TYPES = ("xlsx", "csv")
 COLUMN_TYPES = ("text", "number", "currency", "date", "percent")
 NUMERIC = ("number", "currency", "percent")
@@ -432,6 +436,15 @@ def validate(spec, stored: bool = False) -> dict:
             bad.append(f"{fp}: {e}")
             continue
         entry: dict = {"name": name, "type": type_}
+        if type_ == "pptx":
+            from . import deck                          # noqa: PLC0415
+            n_bad = len(bad)
+            entry["slides"] = deck.validate_slides(f.get("slides"), bad)
+            entry["footer"] = deck.validate_footer(f.get("footer"), bad)
+            if len(bad) > n_bad:
+                bad[n_bad:] = [f"{fp}: {b}" for b in bad[n_bad:]]
+            out_files.append(entry)
+            continue
         sheets, blocks = f.get("sheets"), f.get("blocks")
         if type_ in SHEET_TYPES and not sheets and not blocks:
             bad.append(f"{fp}: a {type_} file needs \"sheets\"")
@@ -774,10 +787,13 @@ def to_text(entry: dict) -> str:
     return "\n\n".join(out) + "\n"
 
 
-def _write_docx(entry: dict, path: str):
+def _write_docx(entry: dict, path: str, reference: dict | None = None):
     from docx import Document                           # noqa: PLC0415
     from docx.shared import Pt                          # noqa: PLC0415
     doc = Document()
+    if reference:
+        from . import docx_template                     # noqa: PLC0415
+        docx_template.apply_reference(doc, reference)
     for b in _blocks_of(entry):
         t = b["type"]
         if t == "heading":
@@ -809,9 +825,22 @@ def _write_docx(entry: dict, path: str):
     doc.save(path)
 
 
-def _render_file(entry: dict, out_dir: str) -> str:
+def _build_on_template(entry: dict, path: str, design: dict):
+    """The deck or document built from the customer's own file."""
+    if entry["type"] == "pptx":
+        from . import deck_template                     # noqa: PLC0415
+        deck_template.build(entry, path, design)
+    else:
+        from . import docx_template                     # noqa: PLC0415
+        docx_template.build(_blocks_of(entry), entry["name"], path, design)
+
+
+def _render_file(entry: dict, out_dir: str, design: dict | None = None) -> str:
     """Write one validated file entry. Returns the path (a .zip for a
-    several-sheet CSV)."""
+    several-sheet CSV). `design` is a template or style example chosen by
+    core/templates.choose(); it applies only to a file of its own kind, and a
+    template that cannot be built on leaves a note in design["failed"] and the
+    file is made in Prism's neutral look instead."""
     type_, stem = entry["type"], entry["name"]
     if type_ == "csv":
         sheets = _sheets_of(entry)
@@ -827,7 +856,26 @@ def _render_file(entry: dict, out_dir: str) -> str:
                 z.writestr(member + ".csv", render_csv(sh))
         return path
     path = _unique_path(out_dir, stem, _EXT_OF_TYPE[type_])
-    if type_ == "xlsx":
+    reference = None
+    if design and design.get("kind_wanted") == type_:
+        if design["mode"] == "template":
+            try:
+                _build_on_template(entry, path, design)
+                design["used"] = True
+                return path
+            except Exception as e:                       # noqa: BLE001
+                design["failed"] = (f"Your template \"{design['name']}\" could not be "
+                                    f"used ({type(e).__name__}), so Prism's plain look "
+                                    "was used instead.")
+        else:
+            reference = design["profile"]
+            design["used"] = True
+    if type_ == "pptx":
+        from . import deck                              # noqa: PLC0415
+        deck.write_pptx(entry, path, *([deck.theme_from_profile(reference)] if reference else []))
+    elif type_ == "docx" and reference:
+        _write_docx(entry, path, reference)
+    elif type_ == "xlsx":
         _write_xlsx(entry, path)
     elif type_ == "docx":
         _write_docx(entry, path)
@@ -851,7 +899,7 @@ def _record(path: str, entry: dict) -> dict:
             "_site_name": os.path.basename(path)}
 
 
-def render(spec: dict, out_dir: str) -> list[dict]:
+def render(spec: dict, out_dir: str, design: dict | None = None) -> list[dict]:
     """Validate and write every file of `spec` into `out_dir`. Returns one
     record per file: {"path","name","type","kind","size","spec",...}. A
     renderer failure raises FileSpecError (so it can be sent back to the model
@@ -861,7 +909,7 @@ def render(spec: dict, out_dir: str) -> list[dict]:
     made: list[dict] = []
     for entry in spec["files"]:
         try:
-            path = _render_file(entry, out_dir)
+            path = _render_file(entry, out_dir, design)
         except FileSpecError:
             raise
         except ImportError as e:
@@ -870,7 +918,10 @@ def render(spec: dict, out_dir: str) -> list[dict]:
         except Exception as e:                           # noqa: BLE001
             raise FileSpecError(f"{entry['name']} could not be built: "
                                 f"{type(e).__name__}: {e}") from e
-        made.append(_record(path, entry))
+        record = _record(path, entry)
+        if design and design.get("used") and design.get("kind_wanted") == entry["type"]:
+            record["template"] = design["name"]
+        made.append(record)
     return made
 
 
@@ -905,6 +956,8 @@ def convertible_to(path: str) -> list[str]:
         entry = load_entry(path)
     except FileSpecError:
         return []
+    if entry["type"] == "pptx":
+        return []                       # a deck has no table or text to convert
     out = [".pdf", ".docx"]
     try:
         _sheets_of(entry)
@@ -922,9 +975,11 @@ def convert(path: str, ext: str, out_dir: str = "") -> dict:
     if not ext.startswith("."):
         ext = "." + ext
     type_ = ext[1:]
-    if type_ not in FILE_TYPES:
-        raise FileSpecError(f"{ext} is not a format Prism can make")
+    if type_ not in FILE_TYPES or type_ == "pptx":
+        raise FileSpecError(f"{ext} is not a format Prism can convert to")
     entry = dict(load_entry(path))
+    if entry["type"] == "pptx":
+        raise FileSpecError("a slide deck cannot be converted to another format")
     entry["type"] = type_
     out_dir = out_dir or os.path.dirname(os.path.abspath(path))
     os.makedirs(out_dir, exist_ok=True)
@@ -1048,7 +1103,23 @@ A DOCUMENT file (type "docx", "pdf", "md" or "txt"):
             {"type": "table", "columns": ["Item", "Status"], "rows": [["Tray", "Done"]]},
             {"type": "code", "text": "..."}]}
 
-File names are plain names (no folders, no ".."), at most 80 characters; the extension is added for you. Make the file the person asked for, with the format they named; if they named none, use xlsx for a table of data and docx for writing."""
+A SLIDE DECK file (type "pptx"):
+{"name": "Q3 results", "type": "pptx", "footer": "Acme Ltd",
+ "slides": [
+  {"layout": "title", "title": "Q3 results", "subtitle": "Finance review", "notes": "what to say"},
+  {"layout": "bullets", "title": "Highlights", "bullets": ["Revenue up 12%", "Two new plants"]},
+  {"layout": "two_column", "title": "Plan vs actual",
+   "left": {"heading": "Plan", "bullets": ["..."]}, "right": {"heading": "Actual", "bullets": ["..."]}},
+  {"layout": "table", "title": "Orders", "columns": ["Item", "Qty"], "rows": [["Tray", "10"]]},
+  {"layout": "chart", "title": "Revenue", "chart": {"kind": "bar", "categories": ["Q1", "Q2"],
+   "series": [{"name": "Revenue", "values": [10, 12.5]}]}},
+  {"layout": "image", "title": "Site", "caption": "Photo of the new plant", "bullets": ["optional"]}]}
+- layout is title, bullets, two_column, table, chart or image. Start with a title slide, then one idea per slide; "notes" (speaker notes) is optional on any slide.
+- Limits that keep text on the slide: title 90 characters; at most 8 bullets of 200 characters (two_column: 6 of 140 per side; image: 5); table at most 6 columns and 10 rows of 60-character cells (split longer tables over two slides); chart kind bar, line or pie, at most 12 categories and 4 series (pie: exactly 1), values are real JSON numbers; at most 40 slides.
+- Plain text only (no Markdown, no bullet characters, no line breaks inside a bullet). An image slide is an empty labelled frame (caption says what picture goes there); never invent a picture, a number or a quote the person did not give; leave a table cell "" when unknown.
+- Keep the person's own language and script (Hindi, Gujarati, ...) exactly. If they gave a number of slides, make exactly that many.
+
+File names are plain names (no folders, no ".."), at most 80 characters; the extension is added for you. Make the file the person asked for, with the format they named; if they named none, use xlsx for a table of data and docx for writing. A presentation, deck or slides is always type pptx."""
 
 
 @dataclass
@@ -1091,7 +1162,7 @@ def _first_turn(task_text: str, context: str, ext_hint: str) -> str:
 def run_file_tool(ai_chat: Callable, task_text: str, attachments_context: str = "",
                   max_turns: int = 3, *, out_dir: str, role: str = "writer",
                   addon: str = "core", feature: str = "file_tool",
-                  ext: str = "") -> ToolResult:
+                  ext: str = "", design: dict | None = None) -> ToolResult:
     """Ask the model to call create_file; validate and render what it sends;
     on a rejection send the exact reason back (same conversation, history
     replayed and capped like ServerSession) until `max_turns`.
@@ -1107,14 +1178,16 @@ def run_file_tool(ai_chat: Callable, task_text: str, attachments_context: str = 
     `ai_chat` (server refused, offline) propagates -- its words are already
     customer copy.
     """
+    from . import templates                              # noqa: PLC0415
     from .server_session import replay_prompt            # noqa: PLC0415
+    system = SYSTEM_PROMPT + templates.system_addendum(design)
     ext_hint = (ext or "").lstrip(".")
     result = ToolResult()
     turns: list[tuple[str, str]] = []
     prompt = _first_turn(task_text, attachments_context, ext_hint)
     declined = ""
     for n in range(1, max(1, int(max_turns)) + 1):
-        reply = ai_chat(role, replay_prompt(turns, prompt), system=SYSTEM_PROMPT,
+        reply = ai_chat(role, replay_prompt(turns, prompt), system=system,
                         json_mode=True, addon=addon, feature=feature)
         result.turns = n
         turns.append(("USER", prompt))
@@ -1126,7 +1199,7 @@ def run_file_tool(ai_chat: Callable, task_text: str, attachments_context: str = 
                 result.message = declined or _NO_FILE
                 result.error = "declined"
                 return result
-            made = render(data, out_dir)
+            made = render(data, out_dir, design)
             if isinstance(data, dict):
                 result.message = str(data.get("message") or "").strip()
             result.ok, result.files, result.error = True, made, ""
@@ -1143,7 +1216,7 @@ def run_file_tool(ai_chat: Callable, task_text: str, attachments_context: str = 
         type_ = type_ if type_ in FILE_TYPES else "xlsx"
         data = spec_from_markdown_table(source, "Table", type_)
         try:
-            made = render(data, out_dir) if data else []
+            made = render(data, out_dir, design) if data else []
         except FileSpecError:
             made = []
         if made:

@@ -2743,7 +2743,7 @@ def _doc_stem(text: str, stage: str) -> str:
 
 
 def _file_tool_step(driver, stage: str, query: str, task: str, text: str,
-                    ext: str) -> dict | None:
+                    ext: str, design: dict | None = None) -> dict | None:
     """The create_file tool loop for a server step. Returns _meet_contract's
     result shape, or None when it could not even start (so the Markdown path
     still gets its turn)."""
@@ -2756,7 +2756,7 @@ def _file_tool_step(driver, stage: str, query: str, task: str, text: str,
             ai_client.chat, query or task, text, max_turns=3, out_dir=folder,
             role=getattr(driver, "role", "") or "writer",
             addon=getattr(driver, "addon", "core"), feature="file_tool",
-            ext=ext)
+            ext=ext, design=design)
     except ai_client.AiError as e:
         ui.warn(f"   couldn't make the file ({e})")
         out["missing"] = str(e)
@@ -2771,14 +2771,20 @@ def _file_tool_step(driver, stage: str, query: str, task: str, text: str,
     out["files"] = res.files
     out["note"] = ("Prism made this file on your computer from the AI's "
                    "structured answer" if not res.fallback else res.message)
-    ui.ok(f"   📊  {out['note']} — "
-          + ", ".join(f["name"] for f in res.files))
+    if design and design.get("failed"):
+        out["note"] += ". " + design["failed"]
+    elif design and design.get("used"):
+        out["note"] += (f". Using {'style example (best effort)' if design['mode'] == 'reference' else 'template'}: "
+                        f"{design['name']}")
+    ui.ok("   📊  " + ui.literal(f"{out['note']} — "
+          + ", ".join(f["name"] for f in res.files)))
     return out
 
 
 def _meet_contract(driver, agent_cfg: dict, stage: str, kind: str,
                    texts: list, made: list, *, query: str = "",
-                   task: str = "", attachments=None, should_stop=None) -> dict:
+                   task: str = "", attachments=None, should_stop=None,
+                   designs=None) -> dict:
     """Hold a finished step to what it owed, and try ONCE to put it right.
 
     This is the half of core/contract.py that touches the page. A step whose
@@ -2804,16 +2810,28 @@ def _meet_contract(driver, agent_cfg: dict, stage: str, kind: str,
     if not short:
         return out
 
-    ext = _c.wanted_ext(query)
+    from . import templates as TPL
+    ext = _c.wanted_ext(query) or TPL.wanted_kind(designs)
+    design = None
+    if kind == "file" and designs is not None and _SS.is_session(driver):
+        # The customer's template (attached, or from their library) for this
+        # file. With no format named, a Word letterhead still applies.
+        design, notes = TPL.choose(ext or ".docx", query, designs)
+        for note in notes:
+            ui.warn("   " + ui.literal(note))
+        if design:
+            ext = ext or ".docx"
+            ui.info("   📐  " + ui.literal(TPL.summary_line(design)))
     ask = _c.reask(kind, ext=ext, query=query, task=task)
     if _SS.is_session(driver):
         ask = ""        # a server chat cannot attach a file; write it ourselves below
         best_text = max((t for t in texts if (t or "").strip()), key=len, default="")
-        if kind == "file" and _c.wants_structured(ext, best_text):
+        if kind == "file" and (design or _c.wants_structured(ext, best_text)):
             # Spreadsheets, CSV and documents with tables: the model returns
             # JSON through the create_file tool and Prism builds the file
             # (core/filespec.py). Markdown below stays for plain prose.
-            tool = _file_tool_step(driver, stage, query, task, best_text, ext)
+            tool = _file_tool_step(driver, stage, query, task, best_text, ext,
+                                   design)
             if tool is not None:
                 return tool
     halted = should_stop or (lambda: False)
@@ -2881,7 +2899,7 @@ def _meet_contract(driver, agent_cfg: dict, stage: str, kind: str,
     try:
         folder = tempfile.mkdtemp(prefix="prism-doc-")
         stem = _doc_stem(best, stage)
-        path, note = _c.document_from_text(best, folder, stem, ext)
+        path, note = _c.document_from_text(best, folder, stem, ext, design)
     except Exception as e:                                  # noqa: BLE001
         ui.warn(f"   couldn't write the document ({e})")
         out["missing"] = short
@@ -6967,8 +6985,14 @@ def run(routing: dict, cfg: dict, attachments=None, on_event=None,
         min_wait: int = 0, image_stages=None, fallback_signal=None,
         motion_skeleton: str = "", stage_skills: dict | None = None,
         followup: bool = False, prior_responses: dict | None = None,
-        reuse_stages: list | None = None, lite: bool = False, film: str = ""):
+        reuse_stages: list | None = None, lite: bool = False, film: str = "",
+        use_templates: bool = False):
     """Execute the pipeline. Returns (responses, links).
+
+    use_templates: apply the customer's own PowerPoint/Word templates
+                 (core/templates.py). On for the main window's tasks only: an
+                 add-on's "template" file (a BOQ format) is material its AI
+                 must read.
 
     film: "reel" or "motion" when this run is part of a film but its own stages
                  do not show it (a script written ahead of the design, a change
@@ -7084,7 +7108,15 @@ def run(routing: dict, cfg: dict, attachments=None, on_event=None,
     from . import lang as L
     from . import skills as SK
 
-    attachments = attachments or []
+    from . import templates as TPL
+    # An attached template or style example is split off here: nothing below
+    # sees it as a file, so it is never uploaded, pasted or analysed. Only the
+    # step that builds the finished file gets it (design_files).
+    all_attachments = list(attachments or [])
+    attachments, design_files = all_attachments, None
+    if use_templates:
+        TPL.mark_roles(all_attachments, query)
+        attachments, design_files = TPL.split(all_attachments)
     source_footage = [a for a in attachments
                       if str(a.get("path", "")).lower().endswith(
                           (".mov", ".mp4", ".m4v", ".webm"))]
@@ -7833,8 +7865,9 @@ def run(routing: dict, cfg: dict, attachments=None, on_event=None,
             return
         _retry_failed_stages(
             {stage: info}, cfg, all_responses, all_links,
-            attachments=attachments, query=query, emit=emit,
+            attachments=all_attachments, query=query, emit=emit,
             should_stop=should_stop, stages=None,
+            use_templates=use_templates,
             pipeline_files=pipeline_files, brand=studio_brand,
             skip_signal=skip_signal, image_stages=image_stages,
             fallback_signal=fallback_signal)
@@ -7851,6 +7884,13 @@ def run(routing: dict, cfg: dict, attachments=None, on_event=None,
                         if i is not None} | set(machine_stages)
     for _i, (_st, _an, _qs) in enumerate(stages):
         _cfg = A.resolve_agent(_st, _an) or {}
+        if _SS.is_session(driver):
+            # On Prism's server the file is built by Prism (core/filespec), not
+            # by the site this tool name stands for, so what the site can
+            # "produce" no longer decides whether a step may owe a file. Left
+            # in, a fresh config's text-only default writer (Jasper) meant a
+            # "make a deck / Excel" request ended with no file.
+            _cfg = {k: v for k, v in _cfg.items() if k != "produces"}
         _planned = routing.get(_st)
         _k = _contract.for_stage(
             _st, _planned.get("kind", "") if isinstance(_planned, dict) else "",
@@ -7864,7 +7904,11 @@ def run(routing: dict, cfg: dict, attachments=None, on_event=None,
             _k = "data"
         stage_kinds[_i] = _k
         _entries.append((_st, _k, _cfg))
-    _file_at = _contract.file_step_index(_entries, query)
+    # "use this template" names no format: the template's own kind is the file.
+    _file_query = query
+    if not _contract.wants_file(query) and TPL.wanted_kind(design_files):
+        _file_query = f"{query} (as a {TPL.wanted_kind(design_files)} file)"
+    _file_at = _contract.file_step_index(_entries, _file_query)
     if _file_at >= 0:
         stage_kinds[_file_at] = "file"
     owed = _contract.promised(
@@ -9526,7 +9570,8 @@ def run(routing: dict, cfg: dict, attachments=None, on_event=None,
                 fixed = _meet_contract(
                     driver, agent_cfg, stage, kind_here, stage_responses,
                     made_here, query=query, attachments=attachments,
-                    task="\n".join(questions), should_stop=stage_halt)
+                    task="\n".join(questions), should_stop=stage_halt,
+                    designs=design_files)
                 if fixed["files"]:
                     _save_artifacts(fixed["files"], query, stage,
                                     link=all_links.get(stage, ""))
@@ -9705,8 +9750,9 @@ def run(routing: dict, cfg: dict, attachments=None, on_event=None,
     if failover and failures and not stopped():
         _retry_failed_stages(
             failures, cfg, all_responses, all_links,
-            attachments=attachments, query=query, emit=emit,
+            attachments=all_attachments, query=query, emit=emit,
             should_stop=should_stop, stages=stages,
+            use_templates=use_templates,
             pipeline_files=pipeline_files, brand=studio_brand,
             skip_signal=skip_signal, image_stages=image_stages)
 
@@ -9755,7 +9801,7 @@ def _retry_failed_stages(failures: dict, cfg: dict, all_responses: dict,
                          all_links: dict, *, attachments, query, emit,
                          should_stop, stages=None, pipeline_files=None,
                          brand=None, skip_signal=None, image_stages=None,
-                         fallback_signal=None) -> None:
+                         fallback_signal=None, use_templates: bool = False) -> None:
     """Give each empty stage to a different tool.
 
     The failure this exists for: forty minutes into a run, the free tier on
@@ -9867,7 +9913,7 @@ def _retry_failed_stages(failures: dict, cfg: dict, all_responses: dict,
                     # is having a bad afternoon retries itself forever.
                     failover=False,
                     pipeline_files_out=recovered_files,
-                    image_stages=image_stages)
+                    image_stages=image_stages, use_templates=use_templates)
             except Exception as e:                       # noqa: BLE001
                 ui.err(f"   {alternative} also failed: {e}")
                 continue

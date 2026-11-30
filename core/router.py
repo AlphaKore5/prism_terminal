@@ -637,6 +637,9 @@ def apply_boq_file_guardrail(query: str, routing: dict, agents: dict,
     exactly as the planner decided; see `_BOQ_FILE_OFF`'s docstring note.
     Returns whether anything was changed.
     """
+    # a template or style example is not a file to take quantities from
+    attachments = [a for a in attachments or [] if not (isinstance(a, dict) and a.get("role")
+                   in ("template", "reference", "template_error"))]
     if not attachments:
         return False
     if not _mentions(query.lower(), _BOQ_FILE_TERMS):
@@ -803,8 +806,10 @@ def _attached_line(attachments) -> str:
     """What is really attached, in a line the brief step cannot misread. The
     brief was inventing attachments ("incorporate the attached cultural study
     excerpts") from a request that only MENTIONED a study."""
-    names = [str(a.get("name") or "").strip() for a in (attachments or [])
-             if isinstance(a, dict)]
+    names = [str(a.get("name") or "").strip()
+             + (" (a template/style example, not content)"
+                if a.get("role") in ("template", "reference", "template_error") else "")
+             for a in (attachments or []) if isinstance(a, dict)]
     names = [n for n in names if n]
     if names:
         return "Files the user attached: " + ", ".join(names) + ".\n"
@@ -1507,6 +1512,10 @@ def route(query: str, cfg: dict, attachments: list | None = None) -> dict:
     api_key = cfg.get("api_key")
     if not api_key:
         raise ValueError("No Groq API key configured. Run /key to add one.")
+
+    # An attached template is never content: decided before anything is written.
+    from . import templates
+    templates.mark_roles(attachments, query)
 
     # Pass 1 — enrichment: expand the raw ask into a professional task brief.
     model = cfg.get("model", "llama-3.3-70b-versatile")

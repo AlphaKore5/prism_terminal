@@ -111,7 +111,8 @@ def run_query(cfg: dict, query: str, dry: bool, attachments: list | None = None,
         cfg_for_run["agents"] = run_agents
 
     try:
-        responses, links = automation.run(routing, cfg_for_run, attachments=attachments, query=query)
+        responses, links = automation.run(routing, cfg_for_run, attachments=attachments, query=query,
+                                         use_templates=True)
     except KeyboardInterrupt:
         raise
     except Exception as e:

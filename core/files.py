@@ -384,6 +384,11 @@ def context_block(attachments: list[dict], uploaded: bool = False) -> str:
     """
     if not attachments:
         return ""
+    from . import templates                             # noqa: PLC0415
+    attachments, designs = templates.split(attachments)
+    notes = "".join(templates.attachment_note(a) for a in designs)
+    if not attachments:
+        return "📎 The user attached the following file(s):\n\n" + notes + "── end of attachments ──\n\n"
     parts = ["📎 The user attached the following file(s). Use them as primary source material:\n"]
     for att in attachments:
         header = f"── {att['name']} ({_human_size(att['size'])}, {att['kind']})"
@@ -424,6 +429,8 @@ def context_block(attachments: list[dict], uploaded: bool = False) -> str:
             parts.append(f"{header}  [spreadsheet]\n{profile}\n")
         else:
             parts.append(f"{header}\n(binary file — uploaded directly to the tool; contents not inlined)\n")
+    if notes:
+        parts.append(notes)
     parts.append("── end of attachments ──\n")
     return "\n".join(parts) + "\n"
 
@@ -432,14 +439,26 @@ def routing_note(attachments: list[dict]) -> str:
     """A short note for the routing brain (full contents are given to agents)."""
     if not attachments:
         return ""
+    from . import templates                             # noqa: PLC0415
+    attachments, designs = templates.split(attachments)
+    design_note = ""
+    if designs:
+        design_note = (
+            f"\nThe user also attached {', '.join(a['name'] for a in designs)} as a "
+            "template or style example. It is NOT source material and no step can "
+            "read it; Prism applies its look to the finished file itself. Write "
+            "prompts for the content only, and plan the file step as usual.\n")
+    if not attachments:
+        return design_note
     names = ", ".join(a["name"] for a in attachments)
     kinds = ", ".join(sorted({a["kind"] for a in attachments}))
     return (
         f"\nThe user attached {len(attachments)} file(s): {names} (types: {kinds}). "
         "Their contents are provided to each agent as context and the raw files are "
         "uploaded to each tool. Write prompts that explicitly use these files.\n"
-    )
+    ) + design_note
 
 
 def upload_paths(attachments: list[dict]) -> list[str]:
-    return [a["path"] for a in attachments]
+    from . import templates                             # noqa: PLC0415
+    return [a["path"] for a in attachments if not templates.is_design(a)]

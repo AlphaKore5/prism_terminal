@@ -19,6 +19,7 @@ selenium>=4.0.0
 # text extraction is skipped. Plain text/code/csv/json need nothing.
 pypdf
 python-docx
+python-pptx          # slide decks (core/deck.py); also needs XlsxWriter, lxml, Pillow
 
 # ── /boq: real quantity takeoff from a CAD drawing (optional) ────
 # Reads DXF geometry directly — no AI ever measures the drawing, so
