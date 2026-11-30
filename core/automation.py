@@ -2813,7 +2813,7 @@ def _meet_contract(driver, agent_cfg: dict, stage: str, kind: str,
     from . import templates as TPL
     ext = _c.wanted_ext(query) or TPL.wanted_kind(designs)
     design = None
-    if kind == "file" and _SS.is_session(driver):
+    if kind == "file" and designs is not None and _SS.is_session(driver):
         # The customer's template (attached, or from their library) for this
         # file. With no format named, a Word letterhead still applies.
         design, notes = TPL.choose(ext or ".docx", query, designs)
@@ -6985,8 +6985,14 @@ def run(routing: dict, cfg: dict, attachments=None, on_event=None,
         min_wait: int = 0, image_stages=None, fallback_signal=None,
         motion_skeleton: str = "", stage_skills: dict | None = None,
         followup: bool = False, prior_responses: dict | None = None,
-        reuse_stages: list | None = None, lite: bool = False, film: str = ""):
+        reuse_stages: list | None = None, lite: bool = False, film: str = "",
+        use_templates: bool = False):
     """Execute the pipeline. Returns (responses, links).
+
+    use_templates: apply the customer's own PowerPoint/Word templates
+                 (core/templates.py). On for the main window's tasks only: an
+                 add-on's "template" file (a BOQ format) is material its AI
+                 must read.
 
     film: "reel" or "motion" when this run is part of a film but its own stages
                  do not show it (a script written ahead of the design, a change
@@ -7106,9 +7112,11 @@ def run(routing: dict, cfg: dict, attachments=None, on_event=None,
     # An attached template or style example is split off here: nothing below
     # sees it as a file, so it is never uploaded, pasted or analysed. Only the
     # step that builds the finished file gets it (design_files).
-    TPL.mark_roles(attachments, query)
     all_attachments = list(attachments or [])
-    attachments, design_files = TPL.split(all_attachments)
+    attachments, design_files = all_attachments, None
+    if use_templates:
+        TPL.mark_roles(all_attachments, query)
+        attachments, design_files = TPL.split(all_attachments)
     source_footage = [a for a in attachments
                       if str(a.get("path", "")).lower().endswith(
                           (".mov", ".mp4", ".m4v", ".webm"))]
@@ -7859,6 +7867,7 @@ def run(routing: dict, cfg: dict, attachments=None, on_event=None,
             {stage: info}, cfg, all_responses, all_links,
             attachments=all_attachments, query=query, emit=emit,
             should_stop=should_stop, stages=None,
+            use_templates=use_templates,
             pipeline_files=pipeline_files, brand=studio_brand,
             skip_signal=skip_signal, image_stages=image_stages,
             fallback_signal=fallback_signal)
@@ -9743,6 +9752,7 @@ def run(routing: dict, cfg: dict, attachments=None, on_event=None,
             failures, cfg, all_responses, all_links,
             attachments=all_attachments, query=query, emit=emit,
             should_stop=should_stop, stages=stages,
+            use_templates=use_templates,
             pipeline_files=pipeline_files, brand=studio_brand,
             skip_signal=skip_signal, image_stages=image_stages)
 
@@ -9791,7 +9801,7 @@ def _retry_failed_stages(failures: dict, cfg: dict, all_responses: dict,
                          all_links: dict, *, attachments, query, emit,
                          should_stop, stages=None, pipeline_files=None,
                          brand=None, skip_signal=None, image_stages=None,
-                         fallback_signal=None) -> None:
+                         fallback_signal=None, use_templates: bool = False) -> None:
     """Give each empty stage to a different tool.
 
     The failure this exists for: forty minutes into a run, the free tier on
@@ -9903,7 +9913,7 @@ def _retry_failed_stages(failures: dict, cfg: dict, all_responses: dict,
                     # is having a bad afternoon retries itself forever.
                     failover=False,
                     pipeline_files_out=recovered_files,
-                    image_stages=image_stages)
+                    image_stages=image_stages, use_templates=use_templates)
             except Exception as e:                       # noqa: BLE001
                 ui.err(f"   {alternative} also failed: {e}")
                 continue

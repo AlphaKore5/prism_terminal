@@ -637,6 +637,9 @@ def apply_boq_file_guardrail(query: str, routing: dict, agents: dict,
     exactly as the planner decided; see `_BOQ_FILE_OFF`'s docstring note.
     Returns whether anything was changed.
     """
+    # a template or style example is not a file to take quantities from
+    attachments = [a for a in attachments or [] if not (isinstance(a, dict) and a.get("role")
+                   in ("template", "reference", "template_error"))]
     if not attachments:
         return False
     if not _mentions(query.lower(), _BOQ_FILE_TERMS):
@@ -1586,8 +1589,7 @@ def route(query: str, cfg: dict, attachments: list | None = None) -> dict:
                 "generated for the reel")
     # Before the skills pass, so a skill is only ever offered a stage that
     # is actually going to run.
-    if apply_boq_file_guardrail(query, routing, agents,
-                                templates.split(attachments)[0]):
+    if apply_boq_file_guardrail(query, routing, agents, attachments):
         ui.info("🛡️  guardrail: a BOQ/BOM from an attached file is one "
                 "document step, not a plan")
     # Surface the enrichment brief so the UI can show the full transformation

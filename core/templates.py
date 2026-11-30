@@ -249,7 +249,8 @@ def mark_roles(attachments, request: str) -> None:
     prompt) and carries its profile in att["_profile"] instead. Safe to call
     again: a file already marked a template stays one (a follow-up request never
     turns it back into content); a "material" file can be promoted."""
-    items = [a for a in (attachments or []) if isinstance(a, dict)]
+    # a file this task itself made (a follow-up) is always material
+    items = [a for a in (attachments or []) if isinstance(a, dict) and not a.get("_deliverable")]
     roles = classify_all([a.get("path", "") for a in items], request)
     for att, role in zip(items, roles):
         if att.get("role") not in (None, "", "material"):
@@ -424,8 +425,9 @@ def system_addendum(chosen: dict | None) -> str:
 
 def summary_line(chosen: dict) -> str:
     """One plain sentence about what was sent to the AI."""
-    what = ("its layout names, colours and fonts" if chosen["kind"] == "pptx"
-            else "its style names, fonts and page setup")
+    what = ("its layout names and sizes, colours, fonts and footer text"
+            if chosen["profile"].get("kind") == "pptx"
+            else "its style names, fonts, page setup and header and footer text")
     if chosen["mode"] == "reference":
         what = "a short summary of its fonts and colours"
     return (f"Using {'style example' if chosen['mode'] == 'reference' else 'template'}: "
