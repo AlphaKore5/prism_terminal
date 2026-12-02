@@ -204,6 +204,17 @@ def local_ready() -> bool:
         os.path.getsize(os.path.join(d, "model.bin")) > 10_000_000
 
 
+def speech_ready(cfg: dict) -> bool:
+    """Can a recording be turned into text right now? Through Prism's server
+    it always can (Whisper large-v3 there); the model on this computer is
+    needed only when there is no server, and the old direct Groq key needs
+    neither."""
+    key = cfg.get("api_key")
+    if key and not _ai.is_server_key(key):
+        return True
+    return _ai.active() or local_ready()
+
+
 def download_local_model(on_progress=lambda done, total: None,
                          cancelled=lambda: False) -> bool:
     """Fetch the model files into local_model_dir(). Each file lands as .part
@@ -257,12 +268,28 @@ def _local_transcribe(wav_bytes: bytes) -> tuple[str, str]:
     return text, (info.language or "")
 
 
-def transcribe(wav_bytes: bytes, cfg: dict) -> tuple[str, str]:
+def transcribe(wav_bytes: bytes, cfg: dict, *, prefer_local: bool = False) -> tuple[str, str]:
     """A WAV recording to (text, detected_language). With AI through Prism's
-    server (or no key at all) Whisper runs on this computer; with the old
-    direct Groq key the recording goes to Groq Whisper as before."""
+    server: Whisper large-v3 there, falling back to the model on this
+    computer when the server can't be used. With no server and no key: the
+    model on this computer. With the old direct Groq key: Groq Whisper."""
     key = cfg.get("api_key")
     if _ai.is_server_key(key) or not key:
+        if prefer_local and local_ready():
+            # the wake-word loop: many short chunks, only listening for
+            # "Prism" -- kept off the server so it can't use up the seat's
+            # call limit
+            return _local_transcribe(wav_bytes)
+        if _ai.active():
+            # Whisper large-v3 through Prism's server first (owner, 3 Dec
+            # 2026): the small model on this computer could not follow
+            # Gujarati or Hindi mixed with English. The local model is only
+            # the fall-back when the server can't be used.
+            try:
+                return _ai.transcribe(wav_bytes)
+            except _ai.AiError:
+                if not local_ready():
+                    raise
         if not local_ready():
             raise RuntimeError(LOCAL_NOT_INSTALLED)
         return _local_transcribe(wav_bytes)

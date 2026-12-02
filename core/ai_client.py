@@ -53,6 +53,7 @@ PATH_STREAM = "/v1/ai/chat/stream"
 PATH_IMAGE = "/v1/ai/image"
 PATH_RUN_COST = "/v1/ai/run-cost"
 PATH_USAGE = "/v1/ai/usage"
+PATH_TRANSCRIBE = "/v1/ai/transcribe"
 
 _RETRY_STATUS = (500, 502, 503, 504)
 
@@ -614,6 +615,15 @@ def image(prompt: str, *, role: str = "image", addon: str = "core",
         raise AiError("EMPTY", "The AI answered but sent no picture. Nothing "
                                "was charged -- please try again.")
     return base64.b64decode(first)
+
+
+def transcribe(wav: bytes, *, timeout: int = 120, retries: int = 1) -> tuple[str, str]:
+    """A WAV recording to (text, language) with Whisper large-v3 on Prism's
+    server (owner, 3 Dec 2026: the model Speak used on Groq, for Gujarati and
+    Hindi mixed with English). No credits are charged for it."""
+    body = {"audio": base64.b64encode(wav).decode("ascii"), "format": "wav"}
+    data = _post(PATH_TRANSCRIBE, body, bearer=True, timeout=timeout, retries=retries)
+    return (str(data.get("text") or "").strip(), str(data.get("language") or ""))
 
 
 def estimate(role: str, *, approx_in_chars: int = 0, max_tokens: int | None = None,
