@@ -245,7 +245,10 @@ def download_local_model(on_progress=lambda done, total: None,
     return True
 
 
-def _local_transcribe(wav_bytes: bytes) -> tuple[str, str]:
+def _local_transcribe(wav_bytes: bytes, english: bool = False) -> tuple[str, str]:
+    """`english`: Whisper's own translate task, so any language spoken comes
+    out as English (owner, 3 Dec 2026). Off for the wake word, which only
+    listens for "Prism" in whatever was said."""
     global _local_model
     import numpy as np
     from faster_whisper import WhisperModel
@@ -263,7 +266,8 @@ def _local_transcribe(wav_bytes: bytes) -> tuple[str, str]:
         audio = audio.astype(np.float32)
     # vad_filter: Whisper on silence invents words ("Thank you."); the
     # voice-activity filter drops the silent parts first.
-    segments, info = _local_model.transcribe(audio, beam_size=1, vad_filter=True)
+    segments, info = _local_model.transcribe(audio, beam_size=1, vad_filter=True,
+                                             task="translate" if english else "transcribe")
     text = " ".join(seg.text.strip() for seg in segments).strip()
     return text, (info.language or "")
 
@@ -285,6 +289,8 @@ def transcribe(wav_bytes: bytes, cfg: dict, *, prefer_local: bool = False) -> tu
             # 2026): the small model on this computer could not follow
             # Gujarati or Hindi mixed with English. The local model is only
             # the fall-back when the server can't be used.
+            # The server answers in English whatever language was spoken
+            # (owner, 3 Dec 2026); so does the fall-back below.
             try:
                 return _ai.transcribe(wav_bytes)
             except _ai.AiError:
@@ -292,7 +298,7 @@ def transcribe(wav_bytes: bytes, cfg: dict, *, prefer_local: bool = False) -> tu
                     raise
         if not local_ready():
             raise RuntimeError(LOCAL_NOT_INSTALLED)
-        return _local_transcribe(wav_bytes)
+        return _local_transcribe(wav_bytes, english=True)
     resp = requests.post(
         TRANSCRIBE_URL,
         headers={"Authorization": f"Bearer {cfg.get('api_key', '')}"},

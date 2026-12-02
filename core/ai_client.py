@@ -618,9 +618,10 @@ def image(prompt: str, *, role: str = "image", addon: str = "core",
 
 
 def transcribe(wav: bytes, *, timeout: int = 120, retries: int = 1) -> tuple[str, str]:
-    """A WAV recording to (text, language) with Whisper large-v3 on Prism's
-    server (owner, 3 Dec 2026: the model Speak used on Groq, for Gujarati and
-    Hindi mixed with English). No credits are charged for it."""
+    """A WAV recording to (English text, spoken language) with Whisper
+    large-v3 on Prism's server (owner, 3 Dec 2026: the model Speak used on
+    Groq, for Gujarati and Hindi mixed with English). The server turns any
+    language spoken into English of the same meaning. No credits are charged."""
     body = {"audio": base64.b64encode(wav).decode("ascii"), "format": "wav"}
     data = _post(PATH_TRANSCRIBE, body, bearer=True, timeout=timeout, retries=retries)
     return (str(data.get("text") or "").strip(), str(data.get("language") or ""))
