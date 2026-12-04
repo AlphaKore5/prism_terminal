@@ -1909,53 +1909,163 @@ def _tag_holes(sh, holes: list, outline: tuple, obstacles: list) -> list:
     return placed
 
 
-def _hole_table(sh, x: float, y: float, named: list, max_w: float) -> float:
-    """The per-part hole schedule as a real table, sized to its content:
-    a header row (Mark | Dia | X | Y | Z | Depth), one numbered row per
-    hole, ruled and column-aligned (numbers right-aligned). Drawn with its
-    top-left at (x, y); returns the table's height. Never wider than
-    `max_w`."""
-    heads = ["MARK", "Ø DIA", "X", "Y", "Z", "DEPTH"]
-    rows = []
-    for h in named:
-        p = h["axis_pt"]
-        d = ("THRU" if h.get("through") else
-             f"{h['depth_mm']:.2f}" if h.get("depth_mm") else "-")
-        rows.append([h["tag"], f"{h['dia_mm']:.2f}", f"{p[0]:.2f}",
-                     f"{p[1]:.2f}", f"{p[2]:.2f}", d])
-    size = 11.5
-    pad = 9
+# The axis each view looks along, and the face names at its low / high end
+# (the front view looks from -Y, the top view from +Z, the side from +X).
+_FACE_AXIS = {"FRONT VIEW": (1, "Front", "Back"),
+              "TOP VIEW": (2, "Bottom", "Top"),
+              "SIDE VIEW": (0, "Left", "Right")}
+_ORIGIN_RED = "#c01c28"
+
+
+def _part_bounds(shape) -> tuple[tuple, tuple]:
+    """(lowest X, Y, Z), (highest X, Y, Z) of the part."""
+    bb = shape.BoundingBox()
+    return ((float(bb.xmin), float(bb.ymin), float(bb.zmin)),
+            (float(bb.xmax), float(bb.ymax), float(bb.zmax)))
+
+
+def _face_word(h: dict, lo: tuple, hi: tuple) -> str:
+    """The face a hole opens on, by where its centre sits along the axis its
+    view looks down: the nearer end of the part. A through hole opens on
+    both, so both are named ("Left/Right")."""
+    axis, low, high = _FACE_AXIS.get(h.get("view", ""), (None, "", ""))
+    if axis is None:
+        return "-"
+    if h.get("through"):
+        return f"{low}/{high}"
+    c = float(h["axis_pt"][axis])
+    return low if c - lo[axis] <= hi[axis] - c else high
+
+
+def _origin_mark(sh, x: float, y: float) -> None:
+    """A small red cross in a circle: X, Y, Z = 0 for the hole table."""
+    sh.circle(x, y, 4.5, stroke=_ORIGIN_RED, sw=1.2)
+    sh.line(x - 7, y, x + 7, y, w=1, color=_ORIGIN_RED)
+    sh.line(x, y - 7, x, y + 7, w=1, color=_ORIGIN_RED)
+
+
+def _depth_words(h: dict) -> str:
+    if h.get("through"):
+        return "Through"
+    if h.get("depth_mm"):
+        return f"{h['depth_mm']:.2f} deep"
+    return "-"
+
+
+def _wrap_words(sh, text: str, size: float, width: float,
+                sep: str = ", ") -> list[str]:
+    """`text` split at `sep` into lines no wider than `width`."""
+    lines, cur = [], ""
+    for part in text.split(sep):
+        trial = f"{cur}{sep}{part}" if cur else part
+        if cur and sh.measure(trial, size) > width:
+            lines.append(cur + sep.rstrip())
+            cur = part
+        else:
+            cur = trial
+    lines.append(cur)
+    return lines
+
+
+def _grid(sh, x: float, y: float, heads: list, rows: list, aligns: str,
+          max_w: float, size: float = 11.5, wrap_col: int = -1,
+          tag_col: int = -1) -> float:
+    """A ruled table, top-left at (x, y), sized to its content and never
+    wider than `max_w`: a shaded header, light stripes on every other row,
+    text columns ("l" in `aligns`) left-aligned and numbers ("r")
+    right-aligned. `wrap_col` may run onto more lines (split at commas);
+    `tag_col` is drawn in the hole-tag blue. Returns the height."""
+    pad = 8
+    n = len(heads)
     while True:
         widths = [max([sh.measure(heads[i], size, "bold")]
                       + [sh.measure(r[i], size) for r in rows]) + 2 * pad
-                  for i in range(6)]
+                  for i in range(n)]
+        if wrap_col >= 0 and sum(widths) > max_w:
+            rest = sum(w for i, w in enumerate(widths) if i != wrap_col)
+            widths[wrap_col] = max(max_w - rest,
+                                   sh.measure(heads[wrap_col], size, "bold")
+                                   + 2 * pad)
         if sum(widths) <= max_w or size <= 8:
             break
         size -= 0.5
-    rh = size + 8
-    head_h = rh + 2
-    tw = sum(widths)
+    cells = [[(_wrap_words(sh, c, size, widths[i] - 2 * pad)
+               if i == wrap_col else [c]) for i, c in enumerate(r)]
+             for r in rows]
+    line_h = size + 5
+    row_hs = [max(len(c) for c in r) * line_h + 5 for r in cells]
+    head_h = size + 12
+    tw, th = sum(widths), head_h + sum(row_hs)
     sh.rect(x, y, tw, head_h, stroke="#555", fill="#e9ecef", sw=1)
-    sh.rect(x, y, tw, head_h + rh * len(rows), stroke="#555", sw=1.2)
+    ry = y + head_h
+    for k, rh in enumerate(row_hs):
+        if k % 2:
+            sh.rect(x, ry, tw, rh, stroke="#f6f7f9", fill="#f6f7f9", sw=1)
+        if k:
+            sh.line(x, ry, x + tw, ry, w=0.5, color="#c8ccd2")
+        ry += rh
+    sh.rect(x, y, tw, th, stroke="#555", sw=1.2)
     cx = x
     for i, wdt in enumerate(widths):
         if i:
-            sh.line(cx, y, cx, y + head_h + rh * len(rows), w=0.6,
-                    color="#888")
-        left_col = i == 0
-        tx = cx + pad if left_col else cx + wdt - pad
-        sh.text(tx, y + head_h - 7, heads[i], size=size, weight="bold",
-                anchor="start" if left_col else "end")
-        for k, r in enumerate(rows):
-            sh.text(tx, y + head_h + (k + 1) * rh - 6, r[i], size=size,
-                    anchor="start" if left_col else "end",
-                    weight="bold" if left_col else "normal",
-                    fill="#1a5fb4" if left_col else "#111")
+            sh.line(cx, y, cx, y + th, w=0.6, color="#9aa0a6")
+        left = aligns[i] == "l"
+        tx = cx + pad if left else cx + wdt - pad
+        anchor = "start" if left else "end"
+        sh.text(tx, y + head_h - 8, heads[i], size=size, weight="bold",
+                anchor=anchor)
+        ry = y + head_h
+        for k, r in enumerate(cells):
+            for j, ln in enumerate(r[i]):
+                sh.text(tx, ry + (j + 1) * line_h - 1, ln, size=size,
+                        anchor=anchor,
+                        weight="bold" if i == tag_col else "normal",
+                        fill="#1a5fb4" if i == tag_col else "#111")
+            ry += row_hs[k]
         cx += wdt
-    for k in range(len(rows)):
-        sh.line(x, y + head_h + k * rh, x + tw, y + head_h + k * rh, w=0.5,
-                color="#bbb")
-    return head_h + rh * len(rows)
+    return th
+
+
+def _hole_table(sh, x: float, y: float, named: list, max_w: float,
+                origin=(0.0, 0.0, 0.0), top=None) -> float:
+    """The per-part hole schedule, drawn top-left at (x, y), never wider
+    than `max_w`; returns its whole height. Three parts:
+
+      1. one row per hole: its tag, size, depth ("Through" or "N deep"),
+         the face it opens on (Front/Back, Top/Bottom, Left/Right; both for
+         a through hole) and its centre, measured from the part's corner
+         marked in red on each view (`origin`; `top` is the far corner)
+      2. two plain lines saying how to read X, Y, Z and FACE
+      3. SAME HOLES: each size and depth once, how many, and which tags --
+         what a machinist sets a drill up for."""
+    hi = top if top is not None else origin
+    rows = []
+    for h in named:
+        p = h["axis_pt"]
+        rows.append([h["tag"], f"{h['dia_mm']:.2f}", _depth_words(h),
+                     _face_word(h, origin, hi) if top is not None else "-",
+                     f"{p[0] - origin[0]:.2f}", f"{p[1] - origin[1]:.2f}",
+                     f"{p[2] - origin[2]:.2f}"])
+    h1 = _grid(sh, x, y, ["HOLE", "Ø DIA", "DEPTH", "FACE", "X", "Y", "Z"],
+               rows, "lrllrrr", max_w, tag_col=0)
+    ny = y + h1 + 18
+    note = ("X, Y, Z: centre of each hole, measured from the corner marked "
+            "in red on each view. FACE: the side of the part the hole opens on.")
+    for ln in _wrap_words(sh, note, 10.5, max_w, sep=" "):
+        sh.text(x, ny, ln, size=10.5, fill="#555")
+        ny += 15
+    groups: dict = {}
+    for h in named:
+        key = (h["dia_mm"], _depth_words(h))
+        groups.setdefault(key, []).append(h["tag"])
+    order = sorted(groups, key=lambda k: (-k[0], k[1]))
+    summary = [[str(len(groups[k])), f"{k[0]:.2f}", k[1],
+                ", ".join(groups[k])] for k in order]
+    sy = ny + 16
+    sh.text(x, sy, "SAME HOLES", size=12, weight="bold")
+    h2 = _grid(sh, x, sy + 8, ["QTY", "Ø DIA", "DEPTH", "HOLES"], summary,
+               "rrll", max_w, wrap_col=3)
+    return (sy + 8 + h2) - y
 
 
 def _draw_part(sh: _Sheet, index: int, part: dict, shape, mode: str,
@@ -1975,6 +2085,7 @@ def _draw_part(sh: _Sheet, index: int, part: dict, shape, mode: str,
     M, W = sh.M, sh.W
     y0 = sh.y
     ext = _extents(shape)
+    origin, far = _part_bounds(shape)
     named = _named_holes(shape)
     by_view: dict[str, list] = {}
     for h in named:
@@ -2029,6 +2140,11 @@ def _draw_part(sh: _Sheet, index: int, part: dict, shape, mode: str,
         left, top, right, bottom = sh.view(proj, bx, by, scale, vw, vh)
         sh.dim_h(left, right, bottom + 24, ext[ax_w])
         sh.dim_v(top, bottom, right + 26, ext[ax_h], label_above=True)
+        if named:                     # X, Y, Z = 0 for the hole table
+            xmin, _xmax, _ymin, ymax = proj["bb"]
+            o = dict(zip("xyz", origin))
+            _origin_mark(sh, left - xmin * scale + o[ax_w] * scale,
+                         top + ymax * scale - o[ax_h] * scale)
 
         # ── tag + leader for every hole this view shows as a circle,
         # the tag outside the outline and clear of the dimension lines ───
@@ -2057,7 +2173,7 @@ def _draw_part(sh: _Sheet, index: int, part: dict, shape, mode: str,
     if named:
         sh.text(W - M, ty - 8, "all sizes in mm", size=11, anchor="end",
                 fill="#555")
-        table_h = _hole_table(sh, tx, ty, named, W - M - tx) + 8
+        table_h = _hole_table(sh, tx, ty, named, W - M - tx, origin, far) + 8
     else:
         sh.text(tx, ty + 14, "no holes", size=13, fill="#555")
         table_h = 30
