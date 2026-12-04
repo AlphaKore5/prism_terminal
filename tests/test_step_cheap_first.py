@@ -268,33 +268,62 @@ def _lie():
     return _bad(claims=[{"type": "hole_count", "part": "PLATE", "value": 9}])
 
 
-def test_haiku_pick_is_the_cheap_path_with_one_escalation_to_sonnet(report, base):
+SONNET = "anthropic/claude-sonnet-5.5"       # an older app's pick: now ignored
+HAIKU = "anthropic/claude-haiku-5.5"
+
+
+@pytest.mark.parametrize("model", ["", HAIKU, SONNET])
+def test_every_question_is_haiku_then_haiku_thinking_longer_never_sonnet(report, base, model):
     fake = Full(_lie(), GOOD)
-    r = ask(report, base, AI_Q, fake, model=sc.MODEL_FAST, attachments=PIC)
+    r = ask(report, base, AI_Q, fake, model=model, attachments=PIC)
     assert r["path"] == sc.PATH_ESCALATED
     assert [(s["role"], s["model"]) for s in fake.sent] == [
-        (sc.ROLE_FAST, sc.MODEL_FAST), (sc.ROLE_PICTURE, sc.MODEL_STRONG)]
+        (sc.ROLE_FAST, ""), ("step.deep", "")]
     assert [s["attachments"] for s in fake.sent] == [PIC, PIC]
     assert "drawing of these parts" in fake.sent[0]["prompt"]
 
 
-def test_sonnet_pick_goes_straight_to_sonnet_once(report, base):
-    fake = Full(GOOD)
-    r = ask(report, base, AI_Q, fake, model=sc.MODEL_STRONG)
-    assert r["path"] == sc.PATH_STRONG and r["verified"]
-    assert [(s["role"], s["model"], s["attachments"]) for s in fake.sent] == [
-        (sc.ROLE_ESCALATE, sc.MODEL_STRONG, None)]
-    assert "drawing of these parts" not in fake.sent[0]["prompt"]
+def test_no_temperature_no_forced_json_and_room_to_think(report, base):
+    seen = []
+    fake = Fake(GOOD)
+
+    def client(role, prompt, **kw):
+        seen.append(kw)
+        return fake(role, prompt, **kw)
+    ask(report, base, AI_Q, client)
+    assert seen[0]["max_tokens"] == sc.MAX_TOKENS == 8000
+    assert "temperature" not in seen[0] and "json_mode" not in seen[0]
+    assert "model" not in seen[0]
 
 
-def test_sonnet_pick_with_a_picture_and_a_failed_check_is_not_retried(report, base):
+class _Missing(Exception):
+    code, detail = "INVALID_REQUEST", {"role": "step.deep"}
+
+
+def test_a_server_without_step_deep_checks_again_on_step_fast(report, base):
     fake = Full(_lie(), GOOD)
-    r = ask(report, base, AI_Q, fake, model=sc.MODEL_STRONG, attachments=PIC)
-    assert r["path"] == sc.PATH_UNVERIFIED and len(fake.sent) == 1
-    assert fake.sent[0]["role"] == sc.ROLE_PICTURE
+
+    def client(role, prompt, **kw):
+        if role == "step.deep":
+            raise _Missing()
+        return fake(role, prompt, **kw)
+    r = ask(report, base, AI_Q, client)
+    assert r["path"] == sc.PATH_ESCALATED and r["verified"]
+    assert [s["role"] for s in fake.sent] == [sc.ROLE_FAST, sc.ROLE_FAST]
 
 
-@pytest.mark.parametrize("model", ["", sc.MODEL_FAST, sc.MODEL_STRONG])
+def test_any_other_refusal_of_step_deep_is_not_hidden(report, base):
+    fake = Full(_lie())
+
+    def client(role, prompt, **kw):
+        if role == "step.deep":
+            raise RuntimeError("server down")
+        return fake(role, prompt, **kw)
+    with pytest.raises(RuntimeError):
+        ask(report, base, AI_Q, client)
+
+
+@pytest.mark.parametrize("model", ["", HAIKU, SONNET])
 def test_local_answers_stay_free_with_a_picture_and_any_pick(report, base, model):
     fake = Full()
     r = ask(report, base, "how many holes are there", fake, model=model,
@@ -305,7 +334,7 @@ def test_local_answers_stay_free_with_a_picture_and_any_pick(report, base, model
     assert not sc.answers_locally(report, AI_Q)
 
 
-@pytest.mark.parametrize("model", [sc.MODEL_FAST, sc.MODEL_STRONG])
+@pytest.mark.parametrize("model", [HAIKU, SONNET])
 def test_both_picks_count_against_the_cap(report, base, monkeypatch, model):
     monkeypatch.setattr(sc, "STEP_AI_FILES_PER_DAY", 1)
     ask(report, base, AI_Q, Full(GOOD), model=model)
@@ -320,7 +349,7 @@ def _boom(*a, **kw):
     raise RuntimeError("server down")
 
 
-@pytest.mark.parametrize("model", ["", sc.MODEL_STRONG])
+@pytest.mark.parametrize("model", ["", SONNET])
 def test_a_failed_call_does_not_count(report, base, monkeypatch, model):
     monkeypatch.setattr(sc, "STEP_AI_FILES_PER_DAY", 1)
     for _ in range(3):
@@ -417,7 +446,7 @@ def test_a_number_from_an_earlier_answer_may_be_repeated(report, base):
 # ── a billed strong answer that fails the checks is shown, with a warning ──
 
 @pytest.mark.parametrize("model,replies", [
-    ("", 2), (sc.MODEL_FAST, 2), (sc.MODEL_STRONG, 1)])
+    ("", 2), (HAIKU, 2), (SONNET, 2)])
 def test_a_failed_strong_answer_is_shown_under_a_warning(report, base, model,
                                                          replies):
     r = ask(report, base, AI_Q, Full(*[_lie()] * replies), model=model)
@@ -429,14 +458,13 @@ def test_a_failed_strong_answer_is_shown_under_a_warning(report, base, model,
 
 
 def test_prose_from_the_strong_model_is_shown_too(report, base):
-    r = ask(report, base, AI_Q, Full("Make the plate 77 mm."),
-            model=sc.MODEL_STRONG)
+    r = ask(report, base, AI_Q, Full("{}", "Make the plate 77 mm."))
     assert sc.UNVERIFIED_WARNING in r["text"] and "77 mm" in r["text"]
 
 
 @pytest.mark.parametrize("raw", ["", '{"changes": [', '{"claims": []}'])
 def test_no_readable_answer_gives_the_plain_message(report, base, raw):
-    r = ask(report, base, AI_Q, Full(raw), model=sc.MODEL_STRONG)
+    r = ask(report, base, AI_Q, Full(raw, raw))
     assert r["text"] == sc.UNVERIFIED_MESSAGE and r["answer"] == ""
 
 

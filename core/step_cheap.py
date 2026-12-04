@@ -1,4 +1,4 @@
-"""STEP questions: local code first, a cheap model second, Sonnet last.
+"""STEP questions: local code first, then Haiku, then Haiku thinking longer.
 
 Why this exists: a STEP file used to cost two calls on the `reasoner` role
 (about 114 credits). Most of what people ask is a fact the measuring code
@@ -11,16 +11,20 @@ The order, for one question about one measured file (`ask()`):
               fields) or a plain edit ("enlarge H3 to 8 mm") is answered by
               code from the report. No AI call, no credits, not counted
               against the AI-file cap.
-  2. CHEAP    Anything else goes to role `step.fast` once (the person's
-              Haiku pick, or no pick), asked for strict JSON. The answer is then run through local validators that
+  2. CHEAP    Anything else goes to role `step.fast` once, asked for
+              strict JSON. The answer is then run through local validators that
               re-check every claim, every named part, hole tag and
               diameter, and every number in the text against the report.
-  3. ESCALATE Only when validation fails: one call on role `reasoner`
-              (Sonnet), told which checks failed, validated the same way.
+  3. ESCALATE Only when validation fails: one call on role `step.deep`
+              (Haiku with a larger thinking budget), told which checks
+              failed, validated the same way.
               Never a second escalation. If that also fails, its answer is
               shown under a "could not be verified" warning and no change is
               offered; an honest empty plan beats an invented edit.
-  Sonnet pick: step 2 is skipped; one validated call on the strong model.
+  Both are Haiku, thinking within a budget the server sets (ROLE_DEFAULTS
+  in the licence server). No Sonnet: since 2026-11-28 every text role is
+  Haiku, and STEP's Sonnet pick and Sonnet escalation were removed on
+  2026-12-04. Nothing here names a model; the server's role decides.
 
 A picture the person agreed to send goes with every AI call. A follow-up
 sends the recent earlier exchanges, and older ones when it refers back
@@ -47,13 +51,10 @@ from typing import Callable
 from . import stepfile as SF
 
 ROLE_FAST = "step.fast"
-ROLE_ESCALATE = "reasoner"
-ROLE_PICTURE = "vision"          # the strong call when a picture goes with it
-
-# The person's pick in STEP. Sent with the call, as before; the server checks
-# it against its allow-list. "" (no pick) leaves the choice to the server.
-MODEL_FAST = "anthropic/claude-haiku-5.5"
-MODEL_STRONG = "anthropic/claude-sonnet-5.5"
+ROLE_ESCALATE = "step.deep"      # reads pictures too; a server without it -> ROLE_FAST
+# Room for the answer AND the thinking (the server's budget for both roles
+# is below this). Was 1,500 with no thinking.
+MAX_TOKENS = 8000
 
 # Earlier chat sent with a follow-up, in characters (about 4 to a token).
 HISTORY_CHARS = 3000             # the recent exchanges, newest kept first
@@ -68,13 +69,12 @@ STEP_AI_FILES_PER_DAY = 40
 
 PATH_LOCAL, PATH_CHEAP, PATH_ESCALATED = "local", "cheap", "escalated"
 PATH_UNVERIFIED, PATH_CAPPED = "unverified", "capped"
-PATH_STRONG = "strong"           # the person picked the strong model
 
 UNVERIFIED_MESSAGE = (
     "Prism could not verify an AI answer against the measurements of this "
     "file, so it is not shown and no change is proposed. Sizes, hole counts "
     "and part names can still be asked directly.")
-# Goes above a strong-model answer that failed the checks: it was billed, so
+# Goes above a check-again answer that failed the checks: it was billed, so
 # it is shown. UNVERIFIED_MESSAGE is for when there is no answer to show.
 UNVERIFIED_WARNING = (
     "Could not be verified: this answer did not pass Prism's checks against "
@@ -679,17 +679,35 @@ def _default_client() -> Callable:
     return ai_client.chat
 
 
-def _call(client, role: str, prompt: str, model: str = "",
+def _role_missing(error: Exception, role: str) -> bool:
+    """The server has no such role yet (it was added before its admin ran
+    roles/create): nothing ran, nothing was charged."""
+    detail = getattr(error, "detail", None) or {}
+    return (getattr(error, "code", "") == "INVALID_REQUEST"
+            and isinstance(detail, dict) and detail.get("role") == role)
+
+
+def _call(client, role: str, prompt: str,
           attachments: list | None = None) -> tuple[dict | None, float, str]:
+    """One call. No model and no temperature are sent: the server's role
+    picks Haiku and its thinking budget, and Claude refuses a set temperature
+    while it thinks. JSON is asked for in the prompt and found by
+    parse_reply(), not forced by the provider."""
     sink: dict = {}
     extra: dict = {}
-    if model:
-        extra["model"] = model
     if attachments:
         extra["attachments"] = attachments
-    text = client(role, prompt, addon="step", feature="step.ask",
-                  json_mode=True, temperature=0.0, max_tokens=1500,
-                  usage_sink=sink, timeout=90, **extra)
+
+    def send(r):
+        return client(r, prompt, addon="step", feature="step.ask",
+                      max_tokens=MAX_TOKENS, usage_sink=sink, timeout=120,
+                      **extra)
+    try:
+        text = send(role)
+    except Exception as e:                              # noqa: BLE001
+        if role == ROLE_FAST or not _role_missing(e, role):
+            raise
+        text = send(ROLE_FAST)
     return parse_reply(text), sink.get("credits_mc", 0) / 1000.0, text
 
 
@@ -711,9 +729,9 @@ def ask(report: dict, question: str, *, licence_id: str = "", client=None,
     `client(role, prompt, **kw) -> str` defaults to ai_client.chat; tests
     pass a fake. `base` is the folder holding the cap and log files.
 
-    `model`: the person's pick. MODEL_STRONG goes straight to the strong
-    model, once. Anything else takes the cheap pass, then one escalation to
-    the strong model only when validation fails. `attachments`: pictures sent
+    `model`: no longer used (STEP had a Haiku / Sonnet pick); kept so an
+    older caller still works. Every question takes the step.fast pass, then
+    one step.deep pass only when validation fails. `attachments`: pictures sent
     with every AI call made here (never for a local answer). `history`:
     earlier exchanges [{"q", "a"}], oldest first, for a follow-up.
 
@@ -737,16 +755,12 @@ def ask(report: dict, question: str, *, licence_id: str = "", client=None,
 
     client = client or _default_client()
     earlier = history_block(history, question)
-    strong = model == MODEL_STRONG
-    strong_role = ROLE_PICTURE if attachments else ROLE_ESCALATE
-    steps = [(strong_role, model, PATH_STRONG)] if strong else [
-        (ROLE_FAST, model, PATH_CHEAP),
-        (strong_role, MODEL_STRONG if model else "", PATH_ESCALATED)]
+    steps = [(ROLE_FAST, PATH_CHEAP), (ROLE_ESCALATE, PATH_ESCALATED)]
     credits, calls, failures, first = 0.0, 0, [], []
-    for role, use, path in steps:
+    for role, path in steps:
         reply, c, raw = _call(client, role, fast_prompt(
             report, question, failures, earlier, bool(attachments)),
-            use, attachments)
+            attachments)
         credits, calls = credits + c, calls + 1
         failures = (validate(report, reply, history) if reply
                     else ["the reply was not valid JSON in the required shape"])
@@ -755,7 +769,7 @@ def ask(report: dict, question: str, *, licence_id: str = "", client=None,
             return done(reply["answer"], _plan_of(reply), path, credits, calls,
                         failures=first)
         first = first or failures
-    # Nothing checked out. The strong model's answer was paid for, so it is
+    # Nothing checked out. The check-again answer was paid for, so it is
     # shown under a warning; its changes are never offered for building.
     count_file(licence_id, key, base=base, now=now)
     answer = _shown_answer(reply, raw)
