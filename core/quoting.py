@@ -477,19 +477,54 @@ def _code_pattern(code: str):
     return re.compile(r"(?<![a-z0-9])" + body + r"(?![a-z0-9])", re.I)
 
 
-def _quantity_near(line: str, start: int, end: int, floor: int = 0) -> Decimal | None:
+# A number with its unit somewhere later in the row: "... 32 OD chrome silicon   250 nos".
+_ROW_QTY = re.compile(r"(?<![\w.,])(\d[\d,]*(?:\.\d+)?)\s*(?:" + _QTY_UNITS + r")\.?(?![\w])", re.I)
+# What may stand before a row number at the start of a line: nothing, "Sr", "S.No", "#", "(".
+_ROW_LEAD = re.compile(r"[\s#(\[]*(?:s\.?\s*no\.?|sr\.?(?:\s*no\.?)?|no\.?)?[\s#:(\[]*", re.I)
+
+
+def _row_quantity(line: str, end: int, ceiling: int) -> Decimal | None:
+    """A quantity written with its unit later in the row, before the next code -- a table row's Qty column."""
+    for m in _ROW_QTY.finditer(line, end, ceiling):
+        if not _PRICE_WORDS.search(line[max(0, m.start() - 12):m.start()]):
+            return to_decimal(m.group(1))
+    return None
+
+
+def _quantity_near(line: str, start: int, end: int, floor: int = 0,
+                   ceiling: int | None = None) -> Decimal | None:
     """The number written beside the code on this line: after it ("1128K x
     40", "1128K - 40 nos") or before it ("40 pcs of 1128K"). Never a number
     that follows a currency or price word, never the code's own digits, and
     never anything before `floor` -- where the previous code on the line
-    ended, so "KJP-150 x 1, also KJP 128" cannot hand the 1 to KJP 128."""
+    ended, so "KJP-150 x 1, also KJP 128" cannot hand the 1 to KJP 128.
+
+    A table row is the one place the number before the code is NOT the
+    quantity: "1   SPR-C-0530   Compression spring ...   250 nos" -- the 1 is
+    the row's serial number (5-Dec-2026: an RFQ PDF was quoted for 1 and 2
+    pieces instead of 250 and 600). So a bare number (no unit) that opens the
+    line is a row number when the row also gives a quantity with its unit
+    after the code, and that one is used; "1." or "1)" with nothing else is a
+    row number with no quantity, so a person is asked."""
+    ceiling = len(line) if ceiling is None else ceiling
     after = _QTY_AFTER.match(line[end:end + 40])
     if after:
         return to_decimal(after.group(1))
-    before = _QTY_BEFORE.search(line[max(floor, start - 40):start])
-    if before and not _PRICE_WORDS.search(line[max(0, start - 60):before.start()]):
-        return to_decimal(before.group(1))
-    return None
+    lo = max(floor, start - 40)
+    before = _QTY_BEFORE.search(line[lo:start])
+    if before and not _PRICE_WORDS.search(line[max(0, start - 60):lo + before.start()]):
+        number = before.group(1)
+        trailing = before.group(0)[len(number):]
+        has_unit = re.match(r"\s*(?:" + _QTY_UNITS + r")\b", trailing, re.I) is not None
+        opens_row = floor == 0 and _ROW_LEAD.fullmatch(line[:lo + before.start()]) is not None
+        if opens_row and not has_unit:
+            row_qty = _row_quantity(line, end, ceiling)
+            if row_qty is not None:
+                return row_qty
+            if re.match(r"\s*[.)]", trailing):
+                return None
+        return to_decimal(number)
+    return _row_quantity(line, end, ceiling)
 
 
 def find_requests(text: str, items: list[RateItem]) -> list[Request]:
@@ -516,9 +551,10 @@ def find_requests(text: str, items: list[RateItem]) -> list[Request]:
             hits.append((m.start(), m.end(), item))
         hits.sort()
         floor = 0
-        for start, end, item in hits:
+        for n, (start, end, item) in enumerate(hits):
+            ceiling = hits[n + 1][0] if n + 1 < len(hits) else len(line)
             found.append((offset + start,
-                          Request(item, _quantity_near(line, start, end, floor),
+                          Request(item, _quantity_near(line, start, end, floor, ceiling),
                                   evidence=line.strip()[:160])))
             floor = end
         offset += len(line) + 1
