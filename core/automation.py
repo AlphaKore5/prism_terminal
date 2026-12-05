@@ -17,6 +17,7 @@ import time
 import shutil
 import tempfile
 import subprocess
+import sys
 import platform
 import webbrowser
 from . import agents as A
@@ -1163,6 +1164,41 @@ def _is_bad_arch_error(e: BaseException) -> bool:
     return "errno 86" in low or "bad cpu type" in low
 
 
+def _patch_and_sign_driver(uc, path: str) -> None:
+    """macOS only: patch the driver the way uc would, then ad-hoc sign it.
+
+    uc rewrites bytes inside chromedriver, which breaks its code signature,
+    and macOS on Apple silicon kills the binary the moment it starts
+    (Selenium: "unexpectedly exited. Status code was: -9"). uc patches and
+    launches inside one call, so Prism patches first -- uc then sees the
+    file is already patched and leaves it alone -- and re-signs in between.
+    A missing or failing codesign is logged, never raised."""
+    if sys.platform != "darwin" or not path:
+        return
+    try:
+        patcher = uc.Patcher(executable_path=path)
+        if not patcher.is_binary_patched(path):
+            patcher.patch_exe()
+    except Exception as e:                                  # noqa: BLE001
+        ui.warn(f"   couldn't patch the browser driver before signing it: {e}")
+        return
+    try:
+        r = subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", path],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            ui.warn(f"   couldn't sign the browser driver: "
+                    f"{(r.stderr or r.stdout).strip()[:200]}")
+    except Exception as e:                                  # noqa: BLE001
+        ui.warn(f"   couldn't sign the browser driver: {e}")
+
+
+def _killed_by_macos(detail: str) -> bool:
+    """chromedriver exited with SIGKILL (-9, or 137 from a shell) on a Mac:
+    macOS refusing a binary whose code signature no longer matches."""
+    return (sys.platform == "darwin"
+            and re.search(r"status code was:?\s*(-9|137)\b", detail, re.I) is not None)
+
+
 def _setup_chrome_driver(version_main=None, reseed: bool = False):
     """Launch undetected-chromedriver against Prism's own persistent profile,
     seeded from the user's real Chrome the first time so their logins carry
@@ -1275,6 +1311,7 @@ def _setup_chrome_driver(version_main=None, reseed: bool = False):
         return kw
 
     try:
+        _patch_and_sign_driver(uc, own_driver)
         drv = uc.Chrome(options=_options(), user_data_dir=tmp,
                         version_main=version_main, **_kwargs(own_driver))
         try:
@@ -1321,6 +1358,7 @@ def _setup_chrome_driver(version_main=None, reseed: bool = False):
             ui.warn(f"   couldn't start Chrome for v{version_main} — retrying "
                     "with whatever driver is current")
         try:
+            _patch_and_sign_driver(uc, own_driver)
             drv = uc.Chrome(options=_options(), user_data_dir=tmp,
                             version_main=version_main if bad_arch else None,
                             **_kwargs(own_driver))
@@ -1353,6 +1391,14 @@ def _setup_chrome_driver(version_main=None, reseed: bool = False):
         # caught up" — sent people to update a browser that was fine.
         if _is_bad_arch_error(e):
             why = _INTEL_DRIVER_HELP
+        elif _killed_by_macos(str(e)):
+            why = ("macOS stopped the browser driver as soon as it started. "
+                   "This is not a Chrome version problem: macOS blocks a "
+                   "driver whose code signature no longer matches.\n\n"
+                   "  1. Press Start again: Prism signs the driver before "
+                   "each launch.\n"
+                   "  2. Still stuck? Settings → Export diagnostics and send "
+                   "the file.")
         elif "could not determine browser executable" in low:
             why = ("Prism drives Google Chrome, and it isn't installed here.\n\n"
                    "  1. Install Google Chrome from google.com/chrome.\n"
