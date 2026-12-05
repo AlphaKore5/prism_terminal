@@ -629,7 +629,7 @@ def is_confident(matches: list[Match], margin: float = 1.6) -> bool:
 # rather than a quotation that is quietly short by one item.
 _FREE_TEXT_ITEM = re.compile(
     r"(?P<desc>[A-Za-z][A-Za-z0-9 ()/,.&+'\-]{3,120}?)"
-    r"\s*(?:[:\-–]{1,2}|\bqty\.?\s*|\bquantity\s*[:\-]?\s*)\s*"
+    r"\s*(?:[:\-–—]{1,2}|\bqty\.?\s*|\bquantity\s*[:\-]?\s*)\s*"
     r"(?P<qty>\d[\d,]*(?:\.\d+)?)"
     r"\s*(?:" + _QTY_UNITS + r")?\b", re.I)
 
@@ -641,13 +641,30 @@ def split_free_text_lines(text: str) -> list[tuple[str, Decimal, str]]:
     is a separate step so this stays testable on its own, the same
     separation find_requests()/_quantity_near() already keep."""
     out: list[tuple[str, Decimal, str]] = []
-    for m in _FREE_TEXT_ITEM.finditer(text or ""):
-        desc = m.group("desc").strip(" \t-:–")
+    seen = set()
+    text = text or ""
+    for m in _FREE_TEXT_ITEM.finditer(text):
+        desc = m.group("desc").strip(" \t-:–—")
         qty = to_decimal(m.group("qty"))
         if len(desc) < 3 or qty <= 0:
             continue
+        # A date or a reference number is not a quantity (5-Dec-2026: "send your quotation by 12-Dec-2026" became
+        # 2026 pieces): the number ends a date ("12-Dec-2026", "12/12/2026"), or carries on into a reference
+        # ("BP/RFQ/2026/311").
+        if _DATE_BEFORE.search(desc) or re.match(r"[/\-.]\d", text[m.end("qty"):m.end("qty") + 2]):
+            continue
+        # The same line read twice (the mail is in the register's notes and in the inquiry's history) is one line.
+        key = (re.sub(r"\s+", " ", desc.lower()), qty)
+        if key in seen:
+            continue
+        seen.add(key)
         out.append((desc, qty, m.group(0).strip()))
     return out
+
+
+_DATE_BEFORE = re.compile(
+    r"\b\d{1,2}\s*[\-/. ]\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?$"
+    r"|\b\d{1,2}\s*[\-/.]\s*\d{1,2}$", re.I)
 
 
 def find_free_text_requests(
