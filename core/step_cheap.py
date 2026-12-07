@@ -344,11 +344,14 @@ def local_answer(report: dict, question: str) -> str | None:
     if re.search(r"\bmaterial|\bmould?ing|\bmetal or plastic|\bplastic\b|"
                  r"\bsheet metal\b", q) and not re.search(r"\bweigh", q):
         return (f"This file was measured as {report['mode']} "
-                f"({'sheet metal' if report['mode'] == 'metal' else 'moulded plastic'}); "
-                "that is the mode chosen when it was opened, not read from "
-                "the file.")
+                f"({'sheet metal' if report['mode'] == 'metal' else 'moulded plastic'})"
+                + (f", {report['material']['name']} at "
+                   f"{report['material']['density_g_cm3']:g} g/cm3"
+                   if report.get("material") else "")
+                + "; that is what was chosen when it was opened, not read "
+                "from the file.")
     if re.search(r"\bweigh|\bmass\b", q):
-        return "\n".join(f"{p['name']}: {SF._weights(p['volume_cm3'], report['mode'])}"
+        return "\n".join(f"{p['name']}: {SF._weights(p['volume_cm3'], report['mode'], p.get('material'))}"
                          for p in scope)
     if re.search(r"\bvolume\b", q):
         return "\n".join(f"{p['name']}: {p['volume_cm3']:.2f} cm3"

@@ -1302,6 +1302,12 @@ def _step_measured(cfg, arg: str, attachments: list):
     ui.ok(f"drawing sheet   → {drawn['png']}")
     for name, path in drawn.get("flats", {}).items():
         ui.ok(f"  {name} flat pattern → {path}")
+    if drawn.get("dxf"):
+        ui.ok(f"drawing sheet   → {drawn['dxf']}")
+    for name, path in drawn.get("flat_dxfs", {}).items():
+        ui.ok(f"  {name} flat pattern, 1:1 cut file → {path}")
+    if drawn.get("dxf_error"):
+        ui.warn(f"DXF not written: {drawn['dxf_error']}")
     return report, out_dir, drawn
 
 
