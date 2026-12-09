@@ -483,12 +483,18 @@ _ROW_QTY = re.compile(r"(?<![\w.,])(\d[\d,]*(?:\.\d+)?)\s*(?:" + _QTY_UNITS + r"
 _ROW_LEAD = re.compile(r"[\s#(\[]*(?:s\.?\s*no\.?|sr\.?(?:\s*no\.?)?|no\.?)?[\s#:(\[]*", re.I)
 
 
+def _row_quantities(line: str, end: int, ceiling: int) -> list[Decimal]:
+    """Every quantity written with its unit later in the row, before the next code -- a table row's Qty column."""
+    return [to_decimal(m.group(1)) for m in _ROW_QTY.finditer(line, end, ceiling)
+            if not _PRICE_WORDS.search(line[max(0, m.start() - 12):m.start()])]
+
+
 def _row_quantity(line: str, end: int, ceiling: int) -> Decimal | None:
-    """A quantity written with its unit later in the row, before the next code -- a table row's Qty column."""
-    for m in _ROW_QTY.finditer(line, end, ceiling):
-        if not _PRICE_WORDS.search(line[max(0, m.start() - 12):m.start()]):
-            return to_decimal(m.group(1))
-    return None
+    """The row's quantity, when the row gives exactly one. Two different numbers with units ("wire 2 m long   100
+    nos": a length and a quantity) are not told apart here -- the Qty column is usually last, but not always, and
+    auto-send can be on -- so the answer is None and a person is asked."""
+    found = _row_quantities(line, end, ceiling)
+    return found[0] if len(set(found)) == 1 else None
 
 
 def _quantity_near(line: str, start: int, end: int, floor: int = 0,
@@ -505,7 +511,9 @@ def _quantity_near(line: str, start: int, end: int, floor: int = 0,
     pieces instead of 250 and 600). So a bare number (no unit) that opens the
     line is a row number when the row also gives a quantity with its unit
     after the code, and that one is used; "1." or "1)" with nothing else is a
-    row number with no quantity, so a person is asked."""
+    row number with no quantity, so a person is asked. So is a row with two
+    different numbers-with-units ("wire 2 m long   100 nos"): the length is not
+    the quantity, and which of the two is, is not guessed."""
     ceiling = len(line) if ceiling is None else ceiling
     after = _QTY_AFTER.match(line[end:end + 40])
     if after:
@@ -518,9 +526,9 @@ def _quantity_near(line: str, start: int, end: int, floor: int = 0,
         has_unit = re.match(r"\s*(?:" + _QTY_UNITS + r")\b", trailing, re.I) is not None
         opens_row = floor == 0 and _ROW_LEAD.fullmatch(line[:lo + before.start()]) is not None
         if opens_row and not has_unit:
-            row_qty = _row_quantity(line, end, ceiling)
-            if row_qty is not None:
-                return row_qty
+            found = _row_quantities(line, end, ceiling)
+            if found:
+                return found[0] if len(set(found)) == 1 else None
             if re.match(r"\s*[.)]", trailing):
                 return None
         return to_decimal(number)
@@ -639,7 +647,12 @@ def split_free_text_lines(text: str) -> list[tuple[str, Decimal, str]]:
     the order written -- (description, quantity, the matched text itself as
     evidence). Pure pattern splitting, no rate-list involved: match_item()
     is a separate step so this stays testable on its own, the same
-    separation find_requests()/_quantity_near() already keep."""
+    separation find_requests()/_quantity_near() already keep.
+
+    A line with the same description and quantity as an earlier one is dropped
+    (the same mail often arrives twice: in the register's notes and in the
+    inquiry's history). The cost: a mail that really lists the same item and
+    quantity twice, say two delivery lots, becomes one line."""
     out: list[tuple[str, Decimal, str]] = []
     seen = set()
     text = text or ""
@@ -651,7 +664,7 @@ def split_free_text_lines(text: str) -> list[tuple[str, Decimal, str]]:
         # A date or a reference number is not a quantity (5-Dec-2026: "send your quotation by 12-Dec-2026" became
         # 2026 pieces): the number ends a date ("12-Dec-2026", "12/12/2026"), or carries on into a reference
         # ("BP/RFQ/2026/311").
-        if _DATE_BEFORE.search(desc) or re.match(r"[/\-.]\d", text[m.end("qty"):m.end("qty") + 2]):
+        if _ends_a_date(desc, qty) or re.match(r"[/\-.]\d", text[m.end("qty"):m.end("qty") + 2]):
             continue
         # The same line read twice (the mail is in the register's notes and in the inquiry's history) is one line.
         key = (re.sub(r"\s+", " ", desc.lower()), qty)
@@ -662,9 +675,18 @@ def split_free_text_lines(text: str) -> list[tuple[str, Decimal, str]]:
     return out
 
 
-_DATE_BEFORE = re.compile(
-    r"\b\d{1,2}\s*[\-/. ]\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?$"
-    r"|\b\d{1,2}\s*[\-/.]\s*\d{1,2}$", re.I)
+_DATE_MONTH_BEFORE = re.compile(
+    r"\b\d{1,2}\s*[\-/. ]\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?$", re.I)
+_DATE_NUMBERS_BEFORE = re.compile(r"\b\d{1,2}\s*[\-/.]\s*\d{1,2}$")
+
+
+def _ends_a_date(desc: str, qty: Decimal) -> bool:
+    """True when `desc` ends the way a date does, so `qty` is its year: "12-Dec" + 2026, "12/12" + 2026. A month name
+    is enough on its own. The numbers-only form ("12/12", "1/2", "M10 x 1.5") is a date only when the number after
+    it is a year: "Pipe 1/2 - 100 nos" and "Bolt M10 x 1.5 - 200 nos" are items, not dates."""
+    if _DATE_MONTH_BEFORE.search(desc):
+        return True
+    return _DATE_NUMBERS_BEFORE.search(desc) is not None and 1900 <= qty <= 2100
 
 
 def find_free_text_requests(
