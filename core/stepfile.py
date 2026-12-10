@@ -109,6 +109,37 @@ _DENSITY = {
     "plastic": [("ABS", 1.04), ("PP", 0.91), ("PC", 1.20), ("Nylon 6", 1.14)],
 }
 
+# The materials a person can pick for the weight (Settings > Measuring
+# options), g/cm3. _DENSITY above stays the short "what it would weigh in
+# the usual ones" list a sheet shows when nobody picked; a pick replaces it
+# with that one material, named, everywhere a weight or material is printed.
+MATERIALS = {
+    "metal": [("CRC steel", 7.85), ("HR steel", 7.85), ("GI sheet", 7.85),
+              ("SS 304", 8.00), ("SS 316", 8.00), ("aluminium", 2.70),
+              ("copper", 8.96), ("brass", 8.50)],
+    "plastic": [("ABS", 1.04), ("PP", 0.91), ("PC", 1.20), ("Nylon 6", 1.14)],
+}
+
+
+def material_for(mode: str, material: str = "", density: float = 0.0) -> dict | None:
+    """The one material a person chose, or None for "not chosen".
+
+    A typed density wins (0.5-25 g/cm3, anything else is a typo and is
+    ignored); a named material from MATERIALS brings its own density; an
+    unknown name with no density is not a choice."""
+    try:
+        d = float(density or 0)
+    except (TypeError, ValueError):
+        d = 0.0
+    name = (material or "").strip()
+    if 0.5 <= d <= 25:
+        return {"name": name or "custom", "density_g_cm3": round(d, 3)}
+    for n, dens in MATERIALS.get(mode, []):
+        if n.lower() == name.lower():
+            return {"name": n, "density_g_cm3": dens}
+    return None
+
+
 # The bend-allowance K-factor: how far into the sheet's thickness the
 # neutral (unstretched) bend line sits, as a fraction of thickness from the
 # inside face. 0.33-0.44 covers most sheet steel/aluminium at ordinary
@@ -167,6 +198,7 @@ def names(report_or_stem) -> dict[str, str]:
     return {
         "xlsx":       f"{stem} - dimensions.xlsx",
         "png":        f"{stem} - drawing sheet.png",
+        "dxf":        f"{stem} - drawing sheet.dxf",
         "review":     f"{stem} - change review.html",
         "modified":   f"{stem} - modified.step",
         "xlsx_after": f"{stem} - dimensions after change.xlsx",
@@ -199,6 +231,12 @@ def flat_image_name(stem: str, part_name: str, index: int) -> str:
     isometric column: 'Assem1 - top - flat pattern.png'."""
     safe = re.sub(r"[^\w.-]", "_", part_name or "") or f"part{index}"
     return f"{stem} - {safe} - flat pattern.png"
+
+
+def flat_dxf_name(stem: str, part_name: str, index: int) -> str:
+    """The same part's flat pattern as a 1:1 cut file:
+    'Assem1 - top - flat pattern.dxf'."""
+    return flat_image_name(stem, part_name, index)[:-len(".png")] + ".dxf"
 
 
 def ai_sheet_name(stem: str, n: int, ext: str = ".png") -> str:
@@ -1043,13 +1081,17 @@ def _measure(name: str, shape, mode: str = "metal", k_factor: float = 0.0) -> di
     }
 
 
-def analyse(path: str, mode: str = "metal", k_factor: float = 0.0) -> dict:
+def analyse(path: str, mode: str = "metal", k_factor: float = 0.0,
+            material: str = "", density: float = 0.0) -> dict:
     """Measure every part of a STEP file. Offline; nothing leaves here.
 
     `k_factor` is the bend-allowance K-factor a flat pattern is unfolded
     with — the customer's own shop value when they have one, Prism's
     default (_DEFAULT_K_FACTOR) otherwise. Always stated in the report,
     so a default is never mistaken for a confirmed shop figure.
+
+    `material` / `density` (g/cm3): the material the person picked for the
+    weight (material_for). Not chosen, the sheet lists the usual ones.
     """
     ok, why = available()
     if not ok:
@@ -1064,6 +1106,9 @@ def analyse(path: str, mode: str = "metal", k_factor: float = 0.0) -> dict:
 
     named = load_parts(path)
     parts = [_measure(name, shape, mode, k_factor) for name, shape in named]
+    chosen = material_for(mode, material, density)
+    for part in parts:
+        part["material"] = chosen
     parts.sort(key=lambda p: -p["volume_cm3"])
 
     compound = _cq.Compound.makeCompound([s for _, s in named])
@@ -1079,6 +1124,9 @@ def analyse(path: str, mode: str = "metal", k_factor: float = 0.0) -> dict:
         "of holes reads a little under its nominal sheet.",
         "A slot's two rounded ends count as two hole positions.",
     ]
+    if chosen:
+        warnings.append(f"Weight uses {chosen['name']} at "
+                        f"{chosen['density_g_cm3']:g} g/cm3 (as chosen).")
     if mode == "metal":
         used_k = k_factor if k_factor > 0 else _DEFAULT_K_FACTOR
         source = "as entered" if k_factor > 0 else "Prism's default — confirm with the shop before quoting"
@@ -1100,6 +1148,7 @@ def analyse(path: str, mode: str = "metal", k_factor: float = 0.0) -> dict:
         "parts": parts,
         "overall_mm": overall,
         "k_factor": round(k_factor if k_factor > 0 else _DEFAULT_K_FACTOR, 4),
+        "material": chosen,
         "_shapes": named,       # for the renderer; stripped before saving
         "warnings": warnings,
     }
@@ -1107,9 +1156,21 @@ def analyse(path: str, mode: str = "metal", k_factor: float = 0.0) -> dict:
 
 # ── words and numbers out ────────────────────────────────────────────────────
 
-def _weights(volume_cm3: float, mode: str) -> str:
+def _weights(volume_cm3: float, mode: str, material: dict | None = None) -> str:
+    if material:
+        return (f"{material['name']} {volume_cm3 * material['density_g_cm3']:.2f} g "
+                f"(at {material['density_g_cm3']:g} g/cm3)")
     return " · ".join(f"{name} {volume_cm3 * dens:.2f} g"
                       for name, dens in _DENSITY[mode])
+
+
+def _material_word(report_or_part: dict, mode: str) -> str:
+    """The material as printed on the sheet: the chosen one, else what the
+    sheet always said (CRC for metal)."""
+    m = report_or_part.get("material")
+    if m:
+        return m["name"]
+    return "CRC" if mode == "metal" else "moulded plastic"
 
 
 def _caption(part: dict, mode: str) -> str:
@@ -1130,7 +1191,7 @@ def report_text(report: dict) -> str:
     for i, part in enumerate(report["parts"], 1):
         lines.append(f"  {i}) {part['name']}  —  {_caption(part, report['mode'])}")
         lines.append(f"     volume {part['volume_cm3']:.2f} cm3 · "
-                     f"weight {_weights(part['volume_cm3'], report['mode'])}")
+                     f"weight {_weights(part['volume_cm3'], report['mode'], part.get('material'))}")
         if part["holes"]:
             lines.append("     holes  " + " · ".join(
                 f"Ø{h['dia_mm']:g} x {h['count']}" for h in part["holes"]))
@@ -1167,6 +1228,8 @@ def write_xlsx(report: dict, path: str) -> str:
     for cell in ws[ws.max_row]:
         cell.font = bold
     first = _DENSITY[report["mode"]][0]
+    if report.get("material"):
+        first = (report["material"]["name"], report["material"]["density_g_cm3"])
     for i, part in enumerate(report["parts"], 1):
         L, W, H = part["size_mm"]
         holes = " · ".join(f"Ø{h['dia_mm']:g} x {h['count']}"
@@ -1719,6 +1782,239 @@ class _Canvas:
         return img
 
 
+class _DxfSheet(_Canvas):
+    """The same page again, written as a DXF a CAD program can open and
+    edit. It records exactly what _Canvas records (it IS a _Canvas, so the
+    layout, the text measuring and every coordinate are the PNG's own) and
+    writes the ops as DXF entities instead of pixels.
+
+    Units are millimetres on an A4-wide page: the sheet is laid out 1240 px
+    wide at ~150 dpi, so one px is 25.4/150 mm. The part views on it are
+    drawn to the sheet's own scale, like any drawing sheet; the 1:1 file a
+    machine cuts from is write_flat_dxf's, not this one."""
+
+    PX_MM = 25.4 / 150
+
+    def save_dxf(self, height, path: str) -> str:
+        import ezdxf
+        from ezdxf.enums import TextEntityAlignment
+        doc = ezdxf.new("R2013", setup=True)
+        doc.header["$INSUNITS"] = 4                    # millimetres
+        doc.header["$LTSCALE"] = 0.5
+        for name, color in (("SHEET", 7), ("HIDDEN", 8), ("TEXT", 7)):
+            doc.layers.add(name, color=color)
+        msp = doc.modelspace()
+        k = self.PX_MM
+        page_h = max(float(height), 60.0) + 20
+
+        def P(x, y):
+            return (x * k, (page_h - y) * k)
+
+        def rgb(c):
+            c = (c or "").lstrip("#")
+            if len(c) == 3:
+                c = "".join(ch * 2 for ch in c)
+            try:
+                return int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
+            except (ValueError, IndexError):
+                return None
+
+        def attribs(layer, color=None, dash=False):
+            d = {"layer": layer}
+            v = rgb(color)
+            if v and v != (17, 17, 17) and v != (0, 0, 0):
+                d["true_color"] = ezdxf.colors.rgb2int(v)
+            if dash:
+                d["linetype"] = "DASHED"
+            return d
+
+        def dark(c):
+            v = rgb(c)
+            return v is not None and sum(v) / 3 < 128
+
+        align = {"start": TextEntityAlignment.LEFT,
+                 "middle": TextEntityAlignment.CENTER,
+                 "end": TextEntityAlignment.RIGHT}
+        msp.add_lwpolyline([P(0, 0), P(self.W, 0), P(self.W, page_h),
+                            P(0, page_h)], close=True,
+                           dxfattribs={"layer": "SHEET", "color": 8})
+        for op in self._ops:
+            kind = op[0]
+            if kind == "text":
+                _, x, y, text, size, anchor, bold, fill, rotate = op
+                t = msp.add_text(str(text), height=size * 0.7 * k,
+                                 dxfattribs=attribs("TEXT", fill))
+                # SVG turns -90 with y running down; DXF's y runs up.
+                if rotate:
+                    t.dxf.rotation = -float(rotate)
+                t.set_placement(P(x, y), align=align.get(anchor,
+                                TextEntityAlignment.LEFT))
+            elif kind == "line":
+                _, x1, y1, x2, y2, w, color, dash = op
+                msp.add_line(P(x1, y1), P(x2, y2),
+                             dxfattribs=attribs("SHEET", color, bool(dash)))
+            elif kind == "rect":
+                _, x, y, w, h, stroke, fill, sw = op
+                if stroke and stroke != "none":
+                    msp.add_lwpolyline([P(x, y), P(x + w, y), P(x + w, y + h),
+                                        P(x, y + h)], close=True,
+                                       dxfattribs=attribs("SHEET", stroke))
+            elif kind == "polygon":
+                _, points, fill, stroke, sw = op
+                pts = [P(px, py) for px, py in points]
+                if len(pts) < 3:
+                    continue
+                if fill and fill != "none" and dark(fill):
+                    hatch = msp.add_hatch(dxfattribs=attribs("SHEET", fill))
+                    hatch.set_solid_fill(rgb=rgb(fill))
+                    hatch.paths.add_polyline_path(pts, is_closed=True)
+                if sw and stroke and stroke != "none":
+                    msp.add_lwpolyline(pts, close=True,
+                                       dxfattribs=attribs("SHEET", stroke))
+            elif kind == "circle":
+                _, cx, cy, r, fill, stroke, sw = op
+                msp.add_circle(P(cx, cy), r * k,
+                               dxfattribs=attribs("SHEET", stroke if stroke != "none" else fill))
+            elif kind == "polyline":
+                _, pts, color, w, dash = op
+                if len(pts) >= 2:
+                    msp.add_lwpolyline([P(px, py) for px, py in pts],
+                                       dxfattribs=attribs("HIDDEN" if dash else "SHEET",
+                                                          color, bool(dash)))
+        doc.saveas(path)
+        return path
+
+
+def _bend_strip(ea, eb):
+    """The bend strip between two panels' facing edges: only as wide as the
+    stretch where the two edges actually face each other. Where one flange
+    is shorter (a bend relief, a notch at the end of the bend) that end
+    stays open, as it is in the part; a hull of the two edges would have
+    closed it."""
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+    # The bend runs along the facing edge's longest straight segment (the
+    # edge piece near the other panel also catches a sliver of each side
+    # edge, which must not tilt the direction).
+    segs = []
+    for g in getattr(unary_union([ea]), "geoms", [ea]):
+        cs = list(g.coords)
+        segs += list(zip(cs, cs[1:]))
+    if not segs:
+        return None
+    (x0, y0), (x1, y1) = max(segs, key=lambda pq: (pq[0][0] - pq[1][0]) ** 2
+                             + (pq[0][1] - pq[1][1]) ** 2)
+    L = _math.hypot(x1 - x0, y1 - y0)
+    if L < 1e-6:
+        return None
+    ux, uy = (x1 - x0) / L, (y1 - y0) / L
+
+    def span(g):
+        cs = [c for part in getattr(g, "geoms", [g]) for c in part.coords]
+        us = [(cx - x0) * ux + (cy - y0) * uy for cx, cy in cs]
+        return min(us), max(us)
+
+    (a0, a1), (b0, b1) = span(ea), span(eb)
+    lo, hi = max(a0, b0), min(a1, b1)
+    if hi - lo <= 1e-6:
+        return None
+    big = 1e4
+    nx, ny = -uy, ux
+    band = Polygon([(x0 + ux * lo + nx * big, y0 + uy * lo + ny * big),
+                    (x0 + ux * hi + nx * big, y0 + uy * hi + ny * big),
+                    (x0 + ux * hi - nx * big, y0 + uy * hi - ny * big),
+                    (x0 + ux * lo - nx * big, y0 + uy * lo - ny * big)])
+    return unary_union([ea, eb]).convex_hull.intersection(band)
+
+
+def _flat_outline(flat: dict, thickness_mm: float):
+    """The flat pattern's ONE cut outline: every panel, joined across each
+    bend strip. unfold() keeps each flat face as its own panel with the bend
+    allowance left as a gap between them (that is what the PNG draws), but a
+    cutting machine needs one closed boundary, not a rectangle per face with
+    the bends cut through. Each pair of panels a bend apart is joined by the
+    hull of their two facing edges -- exactly the strip, so a real notch or
+    relief elsewhere on the edge is never filled in, the way closing the
+    whole shape with a buffer would."""
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+    polys = [Polygon(p).buffer(0) for p in flat["panels"] if len(p) >= 3]
+    polys = [p for p in polys if not p.is_empty]
+    if not polys:
+        return None
+    k = float(flat.get("k_factor") or _DEFAULT_K_FACTOR)
+    gap = 0.0
+    for b in flat.get("bend_lines") or []:
+        ang = _math.radians(abs(float(b.get("angle_deg") or 0)))
+        gap = max(gap, ang * (float(b.get("radius_mm") or 0) + k * thickness_mm))
+    pieces = list(polys)
+    if gap > 0:
+        reach = gap * 1.15 + 0.2
+        for i in range(len(polys)):
+            for j in range(i + 1, len(polys)):
+                a, b = polys[i], polys[j]
+                if a.distance(b) > reach:
+                    continue
+                ea = a.boundary.intersection(b.buffer(reach))
+                eb = b.boundary.intersection(a.buffer(reach))
+                if ea.is_empty or eb.is_empty:
+                    continue
+                strip = _bend_strip(ea, eb)
+                if strip is not None and strip.area > 0:
+                    pieces.append(strip)
+    return unary_union(pieces)
+
+
+def write_flat_dxf(part: dict, path: str) -> str:
+    """One part's flat pattern as a 1:1 DXF in millimetres -- the file a
+    laser or punch takes. Layer CUT: the outline, every window and every
+    hole. Layer BEND: the bend lines (marked, never cut). Layer NOTES: what
+    it is and which K-factor unfolded it, under the part, so the file still
+    says where its size came from once it is passed along."""
+    import ezdxf
+    flat = part["flat"]
+    t = float(part.get("thickness_mm") or 0)
+    doc = ezdxf.new("R2013", setup=True)
+    doc.header["$INSUNITS"] = 4
+    doc.layers.add("CUT", color=7)
+    doc.layers.add("BEND", color=1, linetype="DASHED")
+    doc.layers.add("NOTES", color=3)
+    msp = doc.modelspace()
+
+    def ring(coords):
+        pts = [(round(x, 4), round(y, 4)) for x, y in coords]
+        if len(pts) > 1 and pts[0] == pts[-1]:
+            pts = pts[:-1]
+        if len(pts) >= 3:
+            msp.add_lwpolyline(pts, close=True, dxfattribs={"layer": "CUT"})
+
+    shape = _flat_outline(flat, t)
+    if shape is not None:
+        geoms = getattr(shape, "geoms", [shape])
+        for g in geoms:
+            if g.geom_type != "Polygon":
+                continue
+            ring(g.exterior.coords)
+            for hole in g.interiors:
+                ring(hole.coords)
+    for poly in flat.get("cutouts") or []:
+        ring(poly)
+    for h in flat.get("holes") or []:
+        msp.add_circle((h["x"], h["y"]), float(h["dia_mm"]) / 2,
+                       dxfattribs={"layer": "CUT"})
+    for b in flat.get("bend_lines") or []:
+        msp.add_line((b["x1"], b["y1"]), (b["x2"], b["y2"]),
+                     dxfattribs={"layer": "BEND"})
+    fw, fh = flat["flat_size_mm"]
+    note = (f"{part.get('name', '')}: flat {fw:.2f} x {fh:.2f} mm, "
+            f"thickness {t:.2f} mm, K-factor {float(flat.get('k_factor') or 0):g}. "
+            "Units mm, 1:1. Cut layer CUT; layer BEND is the bend lines, do not cut.")
+    msp.add_text(note, height=max(2.5, min(fw, fh) / 40),
+                 dxfattribs={"layer": "NOTES"}).set_placement((0, -8))
+    doc.saveas(path)
+    return path
+
+
 _GENERIC_NAME = re.compile(
     r"open\s*cascade|step\s*translator|^\s*$|^(none|null|unnamed|untitled|"
     r"no ?name|product|part|assembly|compound|shape)[\s_\-.0-9]*$", re.I)
@@ -2182,7 +2478,7 @@ def _draw_part(sh: _Sheet, index: int, part: dict, shape, mode: str,
     sh.text(col1 + 10, wy, f"volume {part['volume_cm3']:.2f} cm3", size=11.5,
             fill="#444")
     lines, cur = [], ""
-    for item in _weights(part['volume_cm3'], mode).split(" · "):
+    for item in _weights(part['volume_cm3'], mode, part.get('material')).split(" · "):
         trial = f"{cur}  /  {item}" if cur else item
         if cur and sh.measure(trial, 11.5) > col2 - col1 - 34:
             lines.append(cur)
@@ -2368,7 +2664,8 @@ def _draw_flat_pattern(sh: _Sheet, index: int, part: dict, shape,
     sh.text(M, y0 + 22, f"{index}) {_part_title(part, file_name).upper()}", size=19,
             weight="bold")
     sh.text(M + 10, y0 + 44,
-            f"{fw:.2f} x {fh:.2f} x {part['thickness_mm']:.2f} mm crc — 1 nos",
+            f"{fw:.2f} x {fh:.2f} x {part['thickness_mm']:.2f} mm "
+            f"{_material_word(part, 'metal').lower()} — 1 nos",
             size=13, fill="#333")
     y0 += 56
 
@@ -2600,7 +2897,7 @@ def _draw_flat_pattern(sh: _Sheet, index: int, part: dict, shape,
     # them instead. ─────────────────────────────────────────────────────
     sy = max(bottom_edge + 60, y_top + 60)
     sh.text(M, sy, f"t≈{part['thickness_mm']:.2f} mm sheet · volume "
-            f"{part['volume_cm3']:.2f} cm3 · {_weights(part['volume_cm3'], 'metal')}",
+            f"{part['volume_cm3']:.2f} cm3 · {_weights(part['volume_cm3'], 'metal', part.get('material'))}",
             size=11.5, fill="#444")
     sy += 20
     rows = flat["holes"]
@@ -2653,8 +2950,11 @@ def _title_block(sh: _Sheet, report: dict) -> None:
         sh.text(M + 14, y + 36 + k * 18, f"{k + 1}. {n}", size=12, fill="#222")
     y += 36 + len(notes) * 18 + 16
     rows = [("JOB NAME:", report["file"], "DRAWN BY:", "Prism"),
-            ("MATERIAL:", "CRC SHEET" if report["mode"] == "metal"
-             else "MOULDED PLASTIC", "DATE:",
+            ("MATERIAL:", (_material_word(report, report["mode"]).upper()
+                           + (" SHEET" if report["mode"] == "metal" else ""))
+             if report.get("material") else
+             ("CRC SHEET" if report["mode"] == "metal" else "MOULDED PLASTIC"),
+             "DATE:",
              _dt.date.today().strftime("%d-%m-%Y")),
             ("SCALE:", "NTS", "REMARKS:", "Measured offline by Prism — the "
                                          "STEP file never left this machine")]
@@ -2748,6 +3048,22 @@ def render_sheet(report: dict, out_dir: str) -> dict:
     png_path = os.path.join(out_dir, out["png"])
     sh.image(sh.y).save(png_path)
 
+    # The same page as a DXF, and each flat pattern as a 1:1 cut file. A
+    # DXF that cannot be written never costs the PNG (the deliverable a
+    # person already relies on): it is reported, not raised.
+    dxf_path, flat_dxfs, dxf_error = "", {}, ""
+    try:
+        dsh = _DxfSheet()
+        _lay_out_sheet(dsh, report)
+        dxf_path = dsh.save_dxf(dsh.y, os.path.join(out_dir, out["dxf"]))
+        for i, part in enumerate(report["parts"], 1):
+            if part.get("flat"):
+                flat_dxfs[part["name"]] = write_flat_dxf(
+                    part, os.path.join(out_dir,
+                                       flat_dxf_name(stem, part["name"], i)))
+    except Exception as e:                              # noqa: BLE001
+        dxf_error = str(e) or e.__class__.__name__
+
     flats: dict[str, str] = {}
     for i, part in enumerate(report["parts"], 1):
         if not part.get("flat"):
@@ -2760,7 +3076,8 @@ def render_sheet(report: dict, out_dir: str) -> dict:
         fsh.image(fsh.y).save(fpath)
         flats[part["name"]] = fpath
 
-    return {"png": png_path, "flats": flats}
+    return {"png": png_path, "flats": flats, "dxf": dxf_path,
+            "flat_dxfs": flat_dxfs, "dxf_error": dxf_error}
 
 
 def auto_brief(report: dict) -> str:
@@ -2800,7 +3117,10 @@ def auto_brief(report: dict) -> str:
     lines += [
         "",
         "Title block: job name, material "
-        + ("CRC sheet" if report["mode"] == "metal" else "moulded plastic")
+        + ((_material_word(report, report["mode"])
+            + (" sheet" if report["mode"] == "metal" else ""))
+           if report.get("material") else
+           ("CRC sheet" if report["mode"] == "metal" else "moulded plastic"))
         + ", scale NTS, today's date, and the line "
           "'Measured offline by Prism'.",
         "Rules: use EXACTLY the numbers above — do not round, convert or "
