@@ -122,7 +122,9 @@ def mx_host(domain: str, timeout: float = 5.0) -> str:
         return ""
     try:
         resolver = dns.resolver.Resolver()
-        resolver.lifetime = resolver.timeout = timeout
+        # Each name server gets a part of the time. With the two equal, a dead first one (a VPN's, a virtual
+        # adapter's) used up the whole lookup and the next was never asked (13-Dec-2026).
+        resolver.lifetime, resolver.timeout = timeout, min(2.0, timeout)
         answers = resolver.resolve(domain, "MX")
         # Lowest preference first — that is the server the sender is meant to
         # reach, and the one whose provider runs the mailbox.
