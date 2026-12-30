@@ -497,8 +497,33 @@ def _row_quantity(line: str, end: int, ceiling: int) -> Decimal | None:
     return found[0] if len(set(found)) == 1 else None
 
 
+# What follows a number that measures the item instead of counting it: "12 mm", "2.5 mtr", "32 OD", "50 x 40".
+_SIZE_AFTER = re.compile(
+    r"\s*(?:(mm|cm|mtrs?|meters?|metres?|m|inch|inches|ft|feet|gauge|swg|thk|thick|od|id|dia)(?![a-z])|[\"”]|''|[x×]\s*\d)", re.I)
+
+
+def _is_size(line: str, start: int, end: int, limit: int, unit: str) -> bool:
+    """True when line[start:end], a number found where a quantity would be, is a size: "12 mm", "M10". `limit` stops
+    the look before the item's own code. `unit` is what the item is sold by: a firm that sells by the foot means
+    "200 ft" as a quantity."""
+    glued = re.search(r"[a-z]+$", line[:start], re.I)
+    if glued and glued.group().lower() not in ("qty", "x"):
+        return True
+    found = _SIZE_AFTER.match(line[:limit], end)
+    return found is not None and (found.group(1) or "").lower() != (unit or "?").lower().rstrip(".")
+
+
+def _counted_quantity(line: str, start: int, end: int, floor: int, ceiling: int) -> Decimal | None:
+    """The one quantity written with its unit for this code, on either side of it; None when there is not exactly
+    one. What stands before the code belongs to it only when no other code came first."""
+    found = set(_row_quantities(line, end, ceiling))
+    if floor == 0:
+        found |= set(_row_quantities(line, 0, start))
+    return found.pop() if len(found) == 1 else None
+
+
 def _quantity_near(line: str, start: int, end: int, floor: int = 0,
-                   ceiling: int | None = None) -> Decimal | None:
+                   ceiling: int | None = None, unit: str = "") -> Decimal | None:
     """The number written beside the code on this line: after it ("1128K x
     40", "1128K - 40 nos") or before it ("40 pcs of 1128K"). Never a number
     that follows a currency or price word, never the code's own digits, and
@@ -513,14 +538,23 @@ def _quantity_near(line: str, start: int, end: int, floor: int = 0,
     after the code, and that one is used; "1." or "1)" with nothing else is a
     row number with no quantity, so a person is asked. So is a row with two
     different numbers-with-units ("wire 2 m long   100 nos"): the length is not
-    the quantity, and which of the two is, is not guessed."""
+    the quantity, and which of the two is, is not guessed.
+
+    A size is never a quantity: "200 nos L bracket 12 mm BR-12" was read as 12
+    pieces (30-Dec-2026). When the number beside the code is a size, only a
+    number written with its unit counts, and without exactly one a person is
+    asked."""
     ceiling = len(line) if ceiling is None else ceiling
     after = _QTY_AFTER.match(line[end:end + 40])
     if after:
+        if _is_size(line, end + after.start(1), end + after.end(1), ceiling, unit):
+            return _counted_quantity(line, start, end, floor, ceiling)
         return to_decimal(after.group(1))
     lo = max(floor, start - 40)
     before = _QTY_BEFORE.search(line[lo:start])
     if before and not _PRICE_WORDS.search(line[max(0, start - 60):lo + before.start()]):
+        if _is_size(line, lo + before.start(1), lo + before.end(1), start, unit):
+            return _counted_quantity(line, start, end, floor, ceiling)
         number = before.group(1)
         trailing = before.group(0)[len(number):]
         has_unit = re.match(r"\s*(?:" + _QTY_UNITS + r")\b", trailing, re.I) is not None
@@ -562,7 +596,7 @@ def find_requests(text: str, items: list[RateItem]) -> list[Request]:
         for n, (start, end, item) in enumerate(hits):
             ceiling = hits[n + 1][0] if n + 1 < len(hits) else len(line)
             found.append((offset + start,
-                          Request(item, _quantity_near(line, start, end, floor, ceiling),
+                          Request(item, _quantity_near(line, start, end, floor, ceiling, item.unit),
                                   evidence=line.strip()[:160])))
             floor = end
         offset += len(line) + 1
@@ -638,7 +672,9 @@ def is_confident(matches: list[Match], margin: float = 1.6) -> bool:
 _FREE_TEXT_ITEM = re.compile(
     r"(?P<desc>[A-Za-z][A-Za-z0-9 ()/,.&+'\-]{3,120}?)"
     r"\s*(?:[:\-–—]{1,2}|\bqty\.?\s*|\bquantity\s*[:\-]?\s*)\s*"
-    r"(?P<qty>\d[\d,]*(?:\.\d+)?)"
+    r"(?P<qty>\d[\d,]*(?:\.\d+)?)(?![\d,]|\.\d)"
+    # not a size: "L bracket - 12 mm - 200 nos" is 200 of them. Feet are left alone, as some lists sell by the foot.
+    r"(?!\s*(?:(?:mm|cm|inch|inches|gauge|swg|thk|thick|od|id|dia)(?![a-z])|[\"”]|''|[x×]\s*\d))"
     r"\s*(?:" + _QTY_UNITS + r")?\b", re.I)
 
 
